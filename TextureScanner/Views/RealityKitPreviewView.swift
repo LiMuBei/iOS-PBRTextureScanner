@@ -15,7 +15,7 @@ struct RealityKitPreviewView: View {
     @State private var isUpdatingTextures: Bool = false
 
     private var materialCacheKey: String {
-        "\(material.id.uuidString)_\(material.settings.makeSeamless)_\(material.settings.seamlessBlendWidth)_\(material.settings.seamlessLightingBalance)_\(material.settings.normalStrength)_\(material.settings.roughnessBase)_\(material.settings.specularIntensity)_\(material.settings.aoStrength)_\(material.settings.delightStrength)_\(material.settings.depthWeight)_\(material.settings.bumpContrast)_\(tilingRepeat)"
+        "\(material.id.uuidString)_\(material.settings.makeSeamless)_\(material.settings.seamlessBlendWidth)_\(material.settings.seamlessLightingBalance)_\(material.settings.glareSuppression)_\(material.settings.normalStrength)_\(material.settings.roughnessBase)_\(material.settings.specularIntensity)_\(material.settings.aoStrength)_\(material.settings.delightStrength)_\(material.settings.depthWeight)_\(material.settings.bumpContrast)_\(tilingRepeat)"
     }
 
     var body: some View {

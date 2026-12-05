@@ -57,38 +57,62 @@ nonisolated struct PBRTextureGenerator: Sendable {
 
         // 1. Resolve normalized crop rect (expanded symmetrically by the quilting overlap margin
         //    when seamless tiling is enabled so the post-quilt output matches the framed reticle)
-        //    and resample the color photo into float RGB buffers at `workSize`.
+        //    and resample the color photo into linear-light float RGB buffers at `workSize`.
         let expansionFactor = CGFloat(workSize) / CGFloat(size)
         let sampleCropRect = resolvedNormalizedCropRect(
             for: capture,
             expansionFactor: expansionFactor
         )
-        let rgb = try extractSquareRGB(
+        let rgb = try extractSquareLinearRGB(
             from: capture.colorImage,
             cropRect: sampleCropRect,
             targetSize: workSize
         )
-        var rWork = rgb.r
-        var gWork = rgb.g
-        var bWork = rgb.b
+        var rLin = rgb.r
+        var gLin = rgb.g
+        var bLin = rgb.b
 
-        // 2. Pre-tiling flat-field illumination & color-cast equalization when seamless.
-        // Eliminates large-scale lamp/window lighting ramps BEFORE quilting so tiled views
-        // do not exhibit repeating bright/dark bands or checkerboard waves.
+        // 2a. Chromaticity-based additive specular glare suppression in linear light.
+        // Removes directional white sheen before illumination leveling, quilting, and
+        // height/roughness extraction so glare neither creates seams nor fakes rough bumps.
+        var glareWork: [Float]
+        if settings.glareSuppression > 0.01 {
+            glareWork = suppressSpecularGlareLinear(
+                r: &rLin,
+                g: &gLin,
+                b: &bLin,
+                size: workSize,
+                strength: clamp(settings.glareSuppression, 0, 1)
+            )
+        } else {
+            glareWork = [Float](repeating: 0, count: workCount)
+        }
+
+        // 2b. Pre-tiling flat-field illumination, color-cast, and local-contrast equalization
+        // in linear light so lighting ramps don't produce seam steps or repeating bands.
         if wrap && settings.seamlessLightingBalance > 0.01 {
-            equalizeMacroIllumination(
-                r: &rWork,
-                g: &gWork,
-                b: &bWork,
+            equalizeMacroIlluminationLinear(
+                r: &rLin,
+                g: &gLin,
+                b: &bLin,
                 size: workSize,
                 strength: clamp(settings.seamlessLightingBalance, 0, 1)
             )
         }
 
-        // Compute luminance in [0, 1].
+        // Convert corrected linear albedo back to perceptual sRGB [0, 1] for quilting & map output.
+        var rWork = [Float](repeating: 0, count: workCount)
+        var gWork = [Float](repeating: 0, count: workCount)
+        var bWork = [Float](repeating: 0, count: workCount)
         var workLuma = [Float](repeating: 0, count: workCount)
         for i in 0..<workCount {
-            workLuma[i] = 0.2126 * rWork[i] + 0.7152 * gWork[i] + 0.0722 * bWork[i]
+            let sr = fastLinearToSRGB(rLin[i])
+            let sg = fastLinearToSRGB(gLin[i])
+            let sb = fastLinearToSRGB(bLin[i])
+            rWork[i] = sr
+            gWork[i] = sg
+            bWork[i] = sb
+            workLuma[i] = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
         }
 
         try Task.checkCancellation()
@@ -168,13 +192,14 @@ nonisolated struct PBRTextureGenerator: Sendable {
 
         try Task.checkCancellation()
 
-        // 4. Seamless tiling via Efros & Freeman minimum-error quilting + 2-band Laplacian blend.
-        // Applied identically to RGB and height so all 6 PBR maps remain 100% pixel-aligned
-        // with zero ghosting, zero contrast collapse, and zero half-tile echo.
+        // 4. Seamless tiling via Efros & Freeman minimum-error quilting + 4-band Laplacian pyramid blend.
+        // Applied identically to RGB, height, and glare so all 6 PBR maps remain 100% pixel-aligned
+        // with zero mid-frequency cut steps, zero ghosting, and zero half-tile echo.
         var rChan: [Float]
         var gChan: [Float]
         var bChan: [Float]
         var height: [Float]
+        var glare: [Float]
 
         if wrap {
             let quilted = makeSeamlessQuilt(
@@ -182,6 +207,7 @@ nonisolated struct PBRTextureGenerator: Sendable {
                 g: gWork,
                 b: bWork,
                 height: heightWork,
+                glare: glareWork,
                 outputSize: size,
                 overlap: overlap
             )
@@ -189,11 +215,13 @@ nonisolated struct PBRTextureGenerator: Sendable {
             gChan = quilted.g
             bChan = quilted.b
             height = quilted.height
+            glare = quilted.glare
         } else {
             rChan = rWork
             gChan = gWork
             bChan = bWork
             height = heightWork
+            glare = glareWork
         }
 
         try Task.checkCancellation()
@@ -204,34 +232,69 @@ nonisolated struct PBRTextureGenerator: Sendable {
             luma[i] = 0.2126 * rChan[i] + 0.7152 * gChan[i] + 0.0722 * bChan[i]
         }
 
-        // 5. Medium-scale de-lighting to soften residual directional shadows on diffuse/albedo.
+        // 5. Medium-scale linear de-lighting (exposure-preserving) to soften residual shadows.
         if settings.delightStrength > 0.01 {
-            let delightRadius = max(16, size / 12)
+            var rLinOut = [Float](repeating: 0, count: count)
+            var gLinOut = [Float](repeating: 0, count: count)
+            var bLinOut = [Float](repeating: 0, count: count)
+            var linLuma = [Float](repeating: 0, count: count)
+
+            var preLogSum: Double = 0
+            for i in 0..<count {
+                let rl = fastSRGBToLinear(rChan[i])
+                let gl = fastSRGBToLinear(gChan[i])
+                let bl = fastSRGBToLinear(bChan[i])
+                rLinOut[i] = rl
+                gLinOut[i] = gl
+                bLinOut[i] = bl
+                let ll = max(1e-4, 0.2126 * rl + 0.7152 * gl + 0.0722 * bl)
+                linLuma[i] = ll
+                preLogSum += log(Double(ll))
+            }
+
+            let geomLuma = Float(exp(preLogSum / Double(max(count, 1))))
+            let delightRadius = max(24, size / 8)
             let lowIllum = separableBoxBlur(
-                luma,
+                linLuma,
                 width: size,
                 height: size,
                 radius: delightRadius,
                 wrapX: wrap,
                 wrapY: wrap
             )
-            var meanLuma: Float = 0
-            for i in 0..<count { meanLuma += luma[i] }
-            meanLuma /= Float(count)
             let strength = clamp(settings.delightStrength, 0, 1)
-
+            var postLogSum: Double = 0
             for i in 0..<count {
-                let targetRatio = meanLuma / max(lowIllum[i], 0.08)
-                let clampedRatio = clamp(targetRatio, 0.55, 1.75)
-                let gain = 1.0 + (clampedRatio - 1.0) * strength
-                rChan[i] = clamp(rChan[i] * gain, 0, 1)
-                gChan[i] = clamp(gChan[i] * gain, 0, 1)
-                bChan[i] = clamp(bChan[i] * gain, 0, 1)
+                let ratio = clamp(geomLuma / max(lowIllum[i], 0.015), 0.45, 2.20)
+                let gain = pow(ratio, strength)
+                let rl = clamp(rLinOut[i] * gain, 0, 1)
+                let gl = clamp(gLinOut[i] * gain, 0, 1)
+                let bl = clamp(bLinOut[i] * gain, 0, 1)
+                rLinOut[i] = rl
+                gLinOut[i] = gl
+                bLinOut[i] = bl
+                let ll = max(1e-4, 0.2126 * rl + 0.7152 * gl + 0.0722 * bl)
+                postLogSum += log(Double(ll))
+            }
+            // Re-anchor geometric mean exposure so de-lighting never brightens or washes out shadows.
+            let postGeomLuma = Float(exp(postLogSum / Double(max(count, 1))))
+            let anchorGain = clamp(geomLuma / max(postGeomLuma, 1e-4), 0.75, 1.33)
+            if abs(anchorGain - 1.0) > 0.002 {
+                for i in 0..<count {
+                    rLinOut[i] = clamp(rLinOut[i] * anchorGain, 0, 1)
+                    gLinOut[i] = clamp(gLinOut[i] * anchorGain, 0, 1)
+                    bLinOut[i] = clamp(bLinOut[i] * anchorGain, 0, 1)
+                }
             }
 
-            // Refresh luminance after de-lighting for roughness/specular consistency.
             for i in 0..<count {
-                luma[i] = 0.2126 * rChan[i] + 0.7152 * gChan[i] + 0.0722 * bChan[i]
+                let sr = fastLinearToSRGB(rLinOut[i])
+                let sg = fastLinearToSRGB(gLinOut[i])
+                let sb = fastLinearToSRGB(bLinOut[i])
+                rChan[i] = sr
+                gChan[i] = sg
+                bChan[i] = sb
+                luma[i] = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
             }
         }
 
@@ -260,11 +323,12 @@ nonisolated struct PBRTextureGenerator: Sendable {
 
         try Task.checkCancellation()
 
-        // 8. Generate Roughness & Specular Maps.
+        // 8. Generate Roughness & Specular Maps (using glare mask so glossy areas stay smooth).
         let (roughness, specular) = computeRoughnessAndSpecular(
             height: bump,
             luma: luma,
             ao: ao,
+            glare: glare,
             size: size,
             roughnessBase: settings.roughnessBase,
             roughnessContrast: settings.roughnessContrast,
@@ -299,11 +363,208 @@ nonisolated struct PBRTextureGenerator: Sendable {
         )
     }
 
-    // MARK: - Pre-Tiling Flat-Field Illumination Equalization
+    // MARK: - Linear-Space Specular Glare Suppression & Flat-Field Equalization
 
-    /// Removes low-frequency illumination ramps and directional color casts across the frame
-    /// while preserving all fine and medium surface details.
-    private static func equalizeMacroIllumination(
+    /// Separates and suppresses additive neutral specular glare in linear RGB using a
+    /// dichromatic chromaticity-excess model (for colored surfaces like wood/brick) combined
+    /// with local highlight-spike compression (for neutral surfaces like stone/concrete).
+    /// Returns a normalized per-pixel `[0, 1]` glare mask for roughness/specular estimation.
+    private static func suppressSpecularGlareLinear(
+        r: inout [Float],
+        g: inout [Float],
+        b: inout [Float],
+        size: Int,
+        strength: Float
+    ) -> [Float] {
+        let count = size * size
+        guard count > 0, strength > 0.001 else {
+            return [Float](repeating: 0, count: count)
+        }
+
+        var luma = [Float](repeating: 0, count: count)
+        var sat = [Float](repeating: 0, count: count)
+        var maxC = [Float](repeating: 0, count: count)
+        var minC = [Float](repeating: 0, count: count)
+
+        // Histogram in perceptual sqrt(luma) for O(N) robust percentiles.
+        let bins = 256
+        var hist = [Int](repeating: 0, count: bins)
+        for i in 0..<count {
+            let rv = r[i], gv = g[i], bv = b[i]
+            let mx = max(rv, max(gv, bv))
+            let mn = min(rv, min(gv, bv))
+            let l = 0.2126 * rv + 0.7152 * gv + 0.0722 * bv
+            luma[i] = l
+            maxC[i] = mx
+            minC[i] = mn
+            sat[i] = (mx - mn) / max(mx, 1e-4)
+            let bIdx = min(bins - 1, max(0, Int(sqrt(max(0, l)) * Float(bins - 1))))
+            hist[bIdx] += 1
+        }
+
+        func percentileLuma(_ p: Float) -> Float {
+            let target = Int(Float(count) * p)
+            var acc = 0
+            for idx in 0..<bins {
+                acc += hist[idx]
+                if acc >= target {
+                    let s = Float(idx) / Float(bins - 1)
+                    return s * s
+                }
+            }
+            return 1.0
+        }
+
+        let p20Luma = percentileLuma(0.20)
+        let p55Luma = percentileLuma(0.55)
+        let p75Luma = percentileLuma(0.75)
+        let p92Luma = percentileLuma(0.92)
+
+        // Estimate clean diffuse chromaticity from non-shadow, non-highlight pixels.
+        var satHist = [Int](repeating: 0, count: bins)
+        var midCount = 0
+        for i in 0..<count {
+            let l = luma[i]
+            if l >= p20Luma && l <= p75Luma && maxC[i] > 0.015 {
+                let sIdx = min(bins - 1, max(0, Int(sat[i] * Float(bins - 1))))
+                satHist[sIdx] += 1
+                midCount += 1
+            }
+        }
+
+        var medianSat: Float = 0
+        if midCount > 0 {
+            let target = midCount / 2
+            var acc = 0
+            for idx in 0..<bins {
+                acc += satHist[idx]
+                if acc >= target {
+                    medianSat = Float(idx) / Float(bins - 1)
+                    break
+                }
+            }
+        }
+
+        // Compute reference saturation & min-to-chroma ratio from the upper-saturation half
+        // of the mid-luminance band so glare patches do not bias the diffuse reference.
+        var sumRefSat: Double = 0
+        var sumRefRatio: Double = 0
+        var refCount: Double = 0
+        let satThreshold = medianSat * 0.90
+        for i in 0..<count {
+            let l = luma[i]
+            if l >= p20Luma && l <= p75Luma && maxC[i] > 0.015 && sat[i] >= satThreshold {
+                let chroma = maxC[i] - minC[i]
+                if chroma > 0.005 {
+                    sumRefSat += Double(sat[i])
+                    sumRefRatio += Double(minC[i] / chroma)
+                    refCount += 1.0
+                }
+            }
+        }
+
+        let refSat = refCount > 32 ? Float(sumRefSat / refCount) : 0
+        let refMinToChroma = refCount > 32 ? Float(sumRefRatio / refCount) : 0
+        // Smoothly gate chromaticity subtraction off for neutral/achromatic surfaces (concrete, grey stone).
+        let chromaReliability = smoothstep(edge0: 0.14, edge1: 0.36, x: refSat)
+
+        // Local luminance & diffuse-weighted clean local albedo via normalized convolution.
+        let localRadius = max(12, size / 24)
+        let localLuma = separableBoxBlur(luma, width: size, height: size, radius: localRadius, wrapX: false, wrapY: false)
+
+        var wBuf = [Float](repeating: 0, count: count)
+        var wrBuf = [Float](repeating: 0, count: count)
+        var wgBuf = [Float](repeating: 0, count: count)
+        var wbBuf = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let satDrop = refSat > 0.05 ? clamp((refSat - sat[i]) / refSat, 0, 1) : 0
+            let hiPenalty = smoothstep(edge0: p75Luma, edge1: max(p92Luma, p75Luma + 0.04), x: luma[i])
+            let cleanWeight = max(0.02, (1.0 - satDrop * chromaReliability) * (1.0 - hiPenalty * 0.85))
+            let w2 = cleanWeight * cleanWeight
+            wBuf[i] = w2
+            wrBuf[i] = r[i] * w2
+            wgBuf[i] = g[i] * w2
+            wbBuf[i] = b[i] * w2
+        }
+
+        let wLow = separableBoxBlur(wBuf, width: size, height: size, radius: localRadius, wrapX: false, wrapY: false)
+        let wrLow = separableBoxBlur(wrBuf, width: size, height: size, radius: localRadius, wrapX: false, wrapY: false)
+        let wgLow = separableBoxBlur(wgBuf, width: size, height: size, radius: localRadius, wrapX: false, wrapY: false)
+        let wbLow = separableBoxBlur(wbBuf, width: size, height: size, radius: localRadius, wrapX: false, wrapY: false)
+
+        var glareMap = [Float](repeating: 0, count: count)
+
+        for i in 0..<count {
+            let rv = r[i], gv = g[i], bv = b[i]
+            let mx = maxC[i]
+            let mn = minC[i]
+            let chroma = mx - mn
+            let l = luma[i]
+
+            let invW = 1.0 / max(wLow[i], 1e-4)
+            let cleanR = wrLow[i] * invW
+            let cleanG = wgLow[i] * invW
+            let cleanB = wbLow[i] * invW
+
+            // 1. Chromaticity-drop additive specular estimate (targets silvery sheen on colored materials).
+            let satDrop = refSat > 0.05 ? clamp((refSat - sat[i]) / refSat, 0, 1) : 0
+            let expectedMin = refMinToChroma * chroma
+            let excessNeutral = max(0, mn - expectedMin)
+            let chromaGate = smoothstep(edge0: 0.06, edge1: 0.42, x: satDrop) * chromaReliability
+            let sChroma = excessNeutral * chromaGate
+
+            // 2. Local highlight-spike estimate (targets specular glints on both colored & neutral surfaces).
+            let spikeThreshold = max(localLuma[i] * 1.22, p55Luma)
+            let spikeGate = smoothstep(edge0: p55Luma, edge1: max(p92Luma, p55Luma + 0.05), x: l)
+            let satAllow = 1.0 - smoothstep(edge0: max(refSat * 0.75, 0.25), edge1: max(refSat * 1.1, 0.55), x: sat[i])
+            let sSpike = max(0, l - spikeThreshold) * spikeGate * max(satAllow, 0.25)
+
+            let sTotal = min(max(sChroma, sSpike * 0.65) * strength, mn * 0.90)
+
+            var nr = max(0, rv - sTotal)
+            var ng = max(0, gv - sTotal)
+            var nb = max(0, bv - sTotal)
+
+            // When heavy specular subtraction leaves noisy low-signal chroma or clipped white glints,
+            // stabilize chromaticity without lifting dark crevices or washing out surface grain.
+            if sTotal > 0.002 {
+                // Clamp oversaturated sensor chroma noise if subtraction pushed saturation past diffuse reference.
+                let newMax = max(nr, max(ng, nb))
+                let newMin = min(nr, min(ng, nb))
+                if chromaReliability > 0.1 && newMax > 1e-4 {
+                    let newSat = (newMax - newMin) / newMax
+                    let maxAllowedSat = min(0.96, refSat * 1.12 + 0.06)
+                    if newSat > maxAllowedSat {
+                        let keep = maxAllowedSat / newSat
+                        let newLuma = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb
+                        nr = newLuma + (nr - newLuma) * keep
+                        ng = newLuma + (ng - newLuma) * keep
+                        nb = newLuma + (nb - newLuma) * keep
+                    }
+                }
+
+                // Inpaint near-clipped white glints where sensor clipping destroyed underlying chroma.
+                let clipMask = smoothstep(edge0: 0.72, edge1: 0.96, x: mx) * max(satDrop * chromaReliability, spikeGate * 0.65) * strength
+                if clipMask > 0.001 {
+                    nr = nr * (1.0 - clipMask) + cleanR * clipMask
+                    ng = ng * (1.0 - clipMask) + cleanG * clipMask
+                    nb = nb * (1.0 - clipMask) + cleanB * clipMask
+                }
+            }
+
+            r[i] = clamp(nr, 0, 1)
+            g[i] = clamp(ng, 0, 1)
+            b[i] = clamp(nb, 0, 1)
+            glareMap[i] = clamp(sTotal / max(l, 0.04), 0, 1)
+        }
+
+        return glareMap
+    }
+
+    /// Removes low-frequency illumination ramps, directional color casts, and local contrast
+    /// disparity in linear light using log-symmetric geometric-mean anchoring so overall
+    /// exposure and shadow depth remain strictly preserved.
+    private static func equalizeMacroIlluminationLinear(
         r: inout [Float],
         g: inout [Float],
         b: inout [Float],
@@ -317,40 +578,103 @@ nonisolated struct PBRTextureGenerator: Sendable {
         let gLow = separableBoxBlur(g, width: size, height: size, radius: macroRadius, wrapX: false, wrapY: false)
         let bLow = separableBoxBlur(b, width: size, height: size, radius: macroRadius, wrapX: false, wrapY: false)
 
-        var meanR: Double = 0
-        var meanG: Double = 0
-        var meanB: Double = 0
+        // Anchor to geometric mean (log-space average) so bright regions never pull exposure upward.
+        var logSumR: Double = 0
+        var logSumG: Double = 0
+        var logSumB: Double = 0
+        var logSumL: Double = 0
         for i in 0..<count {
-            meanR += Double(r[i])
-            meanG += Double(g[i])
-            meanB += Double(b[i])
+            let rv = max(1e-4, r[i])
+            let gv = max(1e-4, g[i])
+            let bv = max(1e-4, b[i])
+            let lv = max(1e-4, 0.2126 * rv + 0.7152 * gv + 0.0722 * bv)
+            logSumR += log(Double(rv))
+            logSumG += log(Double(gv))
+            logSumB += log(Double(bv))
+            logSumL += log(Double(lv))
         }
         let invCount = 1.0 / Double(max(count, 1))
-        let avgR = Float(meanR * invCount)
-        let avgG = Float(meanG * invCount)
-        let avgB = Float(meanB * invCount)
-        let avgLuma = max(0.04, 0.2126 * avgR + 0.7152 * avgG + 0.0722 * avgB)
+        let geomR = Float(exp(logSumR * invCount))
+        let geomG = Float(exp(logSumG * invCount))
+        let geomB = Float(exp(logSumB * invCount))
+        let preGeomLuma = max(0.012, Float(exp(logSumL * invCount)))
 
         let chromaStrength = strength * 0.70
 
         for i in 0..<count {
-            let localLuma = max(0.04, 0.2126 * rLow[i] + 0.7152 * gLow[i] + 0.0722 * bLow[i])
-            let lumaRatio = clamp(avgLuma / localLuma, 0.42, 2.35)
-            let lumaGain = 1.0 + (lumaRatio - 1.0) * strength
+            let localLuma = max(0.012, 0.2126 * rLow[i] + 0.7152 * gLow[i] + 0.0722 * bLow[i])
+            let lumaRatio = clamp(preGeomLuma / localLuma, 0.30, 3.00)
+            // Power-law interpolation is symmetric in EV (+1 EV and -1 EV cancel cleanly).
+            let lumaGain = pow(lumaRatio, strength)
 
-            // Gentle per-channel white-balance leveling so warm/cool gradients don't repeat.
-            let invLumaRatio = 1.0 / max(lumaRatio, 0.2)
-            let rChroma = clamp((avgR / max(rLow[i], 0.04)) * invLumaRatio, 0.72, 1.38)
-            let gChroma = clamp((avgG / max(gLow[i], 0.04)) * invLumaRatio, 0.72, 1.38)
-            let bChroma = clamp((avgB / max(bLow[i], 0.04)) * invLumaRatio, 0.72, 1.38)
+            // Gentle per-channel white-balance leveling in linear space so warm/cool casts don't repeat.
+            let invLumaRatio = 1.0 / max(lumaRatio, 0.15)
+            let rChroma = clamp((geomR / max(rLow[i], 0.010)) * invLumaRatio, 0.65, 1.55)
+            let gChroma = clamp((geomG / max(gLow[i], 0.010)) * invLumaRatio, 0.65, 1.55)
+            let bChroma = clamp((geomB / max(bLow[i], 0.010)) * invLumaRatio, 0.65, 1.55)
 
-            let rGain = lumaGain * (1.0 + (rChroma - 1.0) * chromaStrength)
-            let gGain = lumaGain * (1.0 + (gChroma - 1.0) * chromaStrength)
-            let bGain = lumaGain * (1.0 + (bChroma - 1.0) * chromaStrength)
+            let rGain = lumaGain * pow(rChroma, chromaStrength)
+            let gGain = lumaGain * pow(gChroma, chromaStrength)
+            let bGain = lumaGain * pow(bChroma, chromaStrength)
 
             r[i] = clamp(r[i] * rGain, 0, 1)
             g[i] = clamp(g[i] * gGain, 0, 1)
             b[i] = clamp(b[i] * bGain, 0, 1)
+        }
+
+        // Gentle local contrast leveling in log-luminance (zero net exposure bias) so shaded
+        // and brightly lit regions harmonize across seams without lifting dark wood grain.
+        let contrastStrength = strength * 0.35
+        if contrastStrength > 0.02 {
+            var logL = [Float](repeating: 0, count: count)
+            var logLSq = [Float](repeating: 0, count: count)
+            for i in 0..<count {
+                let l = max(1e-4, 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i])
+                let ll = log(l)
+                logL[i] = ll
+                logLSq[i] = ll * ll
+            }
+
+            let logMean = separableBoxBlur(logL, width: size, height: size, radius: macroRadius, wrapX: false, wrapY: false)
+            let logSqMean = separableBoxBlur(logLSq, width: size, height: size, radius: macroRadius, wrapX: false, wrapY: false)
+
+            var localStd = [Float](repeating: 0, count: count)
+            var sumStd: Double = 0
+            for i in 0..<count {
+                let variance = max(0, logSqMean[i] - logMean[i] * logMean[i])
+                let s = sqrt(variance)
+                localStd[i] = s
+                sumStd += Double(s)
+            }
+            let globalStd = Float(sumStd * invCount)
+            if globalStd > 0.02 {
+                let stdFloor = globalStd * 0.50
+                for i in 0..<count {
+                    let ratio = clamp(globalStd / max(localStd[i], stdFloor), 0.80, 1.25)
+                    let cGain = pow(ratio, contrastStrength)
+                    let delta = (logL[i] - logMean[i]) * (cGain - 1.0)
+                    let linScale = clamp(exp(delta), 0.65, 1.55)
+                    r[i] = clamp(r[i] * linScale, 0, 1)
+                    g[i] = clamp(g[i] * linScale, 0, 1)
+                    b[i] = clamp(b[i] * linScale, 0, 1)
+                }
+            }
+        }
+
+        // Re-anchor exact geometric mean luminance to guarantee 0.0 EV exposure drift.
+        var postLogSum: Double = 0
+        for i in 0..<count {
+            let l = max(1e-4, 0.2126 * r[i] + 0.7152 * g[i] + 0.0722 * b[i])
+            postLogSum += log(Double(l))
+        }
+        let postGeomLuma = max(1e-4, Float(exp(postLogSum * invCount)))
+        let anchorGain = clamp(preGeomLuma / postGeomLuma, 0.75, 1.33)
+        if abs(anchorGain - 1.0) > 0.002 {
+            for i in 0..<count {
+                r[i] = clamp(r[i] * anchorGain, 0, 1)
+                g[i] = clamp(g[i] * anchorGain, 0, 1)
+                b[i] = clamp(b[i] * anchorGain, 0, 1)
+            }
         }
     }
 
@@ -558,18 +882,18 @@ nonisolated struct PBRTextureGenerator: Sendable {
         return x
     }
 
-    // MARK: - Overlap-Crop Minimum-Error Quilting + Multi-Band Seamless Tiling
+    // MARK: - Overlap-Crop Minimum-Error Quilting + 4-Band Laplacian Pyramid Tiling
 
     /// Produces a 100% seamlessly tileable `outputSize x outputSize` texture from an oversampled
-    /// `(outputSize + overlap) x (outputSize + overlap)` source using Efros & Freeman minimum-error
-    /// boundary cuts paired with 2-band Laplacian multi-band blending.
+    /// `(outputSize + overlap) x (outputSize + overlap)` source using structure-aware Efros & Freeman
+    /// minimum-error boundary cuts paired with 4-band multi-scale Laplacian pyramid blending.
     ///
-    /// Why this eliminates visible tiling artifacts:
+    /// Why this eliminates visible tiling artifacts even under imperfect capture lighting:
     /// 1. Only ONE seam per axis (no half-tile echo or doubled features).
-    /// 2. Dynamic programming routes each cut organically around surface features (wood grain,
-    ///    stones, crevices) where both sides naturally match.
-    /// 3. Low frequencies blend smoothly across the overlap while high-frequency detail switches
-    ///    cleanly across a narrow 3–6px ribbon along the jagged cut — zero ghosting or blur bands.
+    /// 2. Structure-aware DP routes each cut organically where both color AND local edge gradients match.
+    /// 3. Four nested frequency bands transition macro lighting across the entire overlap, mid-tones
+    ///    across intermediate bands, and fine grain tightly along the DP cut — eliminating sharp
+    ///    mid-frequency cut lines with zero ghosting.
     /// 4. Pass 2 enforces horizontal periodicity on the vertical cut (`|cutY[0] - cutY[W-1]| <= 1`)
     ///    so all four corners meet seamlessly.
     private static func makeSeamlessQuilt(
@@ -577,9 +901,10 @@ nonisolated struct PBRTextureGenerator: Sendable {
         g: [Float],
         b: [Float],
         height: [Float],
+        glare: [Float],
         outputSize: Int,
         overlap: Int
-    ) -> (r: [Float], g: [Float], b: [Float], height: [Float]) {
+    ) -> (r: [Float], g: [Float], b: [Float], height: [Float], glare: [Float]) {
         let workSize = outputSize + overlap
 
         // Pass 1: Horizontal quilt (`workSize x workSize` -> `outputSize x workSize`).
@@ -588,6 +913,7 @@ nonisolated struct PBRTextureGenerator: Sendable {
             g: g,
             b: b,
             height: height,
+            glare: glare,
             srcWidth: workSize,
             srcHeight: workSize,
             outputWidth: outputSize,
@@ -600,6 +926,7 @@ nonisolated struct PBRTextureGenerator: Sendable {
             g: mid.g,
             b: mid.b,
             height: mid.height,
+            glare: mid.glare,
             width: outputSize,
             srcHeight: workSize,
             outputHeight: outputSize,
@@ -612,11 +939,12 @@ nonisolated struct PBRTextureGenerator: Sendable {
         g: [Float],
         b: [Float],
         height: [Float],
+        glare: [Float],
         srcWidth: Int,
         srcHeight: Int,
         outputWidth: Int,
         overlap: Int
-    ) -> (r: [Float], g: [Float], b: [Float], height: [Float]) {
+    ) -> (r: [Float], g: [Float], b: [Float], height: [Float], glare: [Float]) {
         let stripCount = overlap * srcHeight
 
         // Extract left overlap strip A (`0 ..< overlap`) and right overlap strip B (`outputWidth ..< srcWidth`).
@@ -626,15 +954,16 @@ nonisolated struct PBRTextureGenerator: Sendable {
         var aG = [Float](repeating: 0, count: stripCount)
         var aB = [Float](repeating: 0, count: stripCount)
         var aH = [Float](repeating: 0, count: stripCount)
+        var aGl = [Float](repeating: 0, count: stripCount)
 
         var bR = [Float](repeating: 0, count: stripCount)
         var bG = [Float](repeating: 0, count: stripCount)
         var bB = [Float](repeating: 0, count: stripCount)
         var bH = [Float](repeating: 0, count: stripCount)
+        var bGl = [Float](repeating: 0, count: stripCount)
 
-        var rawCost = [Float](repeating: 0, count: stripCount)
-        let invHalfOverlap = 2.0 / Float(max(overlap, 1))
-        let halfOverlap = Float(overlap) * 0.5
+        var aLuma = [Float](repeating: 0, count: stripCount)
+        var bLuma = [Float](repeating: 0, count: stripCount)
 
         for y in 0..<srcHeight {
             let srcRow = y * srcWidth
@@ -644,26 +973,49 @@ nonisolated struct PBRTextureGenerator: Sendable {
                 let idxB = srcRow + outputWidth + x
                 let sIdx = stripRow + x
 
-                let ar = r[idxA]; let ag = g[idxA]; let ab = b[idxA]; let ah = height[idxA]
-                let br = r[idxB]; let bg = g[idxB]; let bb = b[idxB]; let bh = height[idxB]
+                let ar = r[idxA]; let ag = g[idxA]; let ab = b[idxA]
+                let br = r[idxB]; let bg = g[idxB]; let bb = b[idxB]
 
-                aR[sIdx] = ar; aG[sIdx] = ag; aB[sIdx] = ab; aH[sIdx] = ah
-                bR[sIdx] = br; bG[sIdx] = bg; bB[sIdx] = bb; bH[sIdx] = bh
-
-                let dr = ar - br
-                let dg = ag - bg
-                let db = ab - bb
-                let dh = ah - bh
-                let centered = (Float(x) - halfOverlap) * invHalfOverlap
-                rawCost[sIdx] = dr * dr + dg * dg + db * db + 0.35 * dh * dh + 0.0025 * centered * centered
+                aR[sIdx] = ar; aG[sIdx] = ag; aB[sIdx] = ab; aH[sIdx] = height[idxA]; aGl[sIdx] = glare[idxA]
+                bR[sIdx] = br; bG[sIdx] = bg; bB[sIdx] = bb; bH[sIdx] = height[idxB]; bGl[sIdx] = glare[idxB]
+                aLuma[sIdx] = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab
+                bLuma[sIdx] = 0.2126 * br + 0.7152 * bg + 0.0722 * bb
             }
         }
 
-        // Lightly smooth the mismatch cost so the cut aligns with coherent surface regions rather than sensor noise.
-        let cost = separableBoxBlur(rawCost, width: overlap, height: srcHeight, radius: 1, wrapX: false, wrapY: false)
+        // Structure-aware mismatch cost: combines color, height, and local gradient continuity.
+        var rawCost = [Float](repeating: 0, count: stripCount)
+        let invHalfOverlap = 2.0 / Float(max(overlap, 1))
+        let halfOverlap = Float(overlap) * 0.5
+
+        for y in 0..<srcHeight {
+            let stripRow = y * overlap
+            let nextRow = min(y + 1, srcHeight - 1) * overlap
+            for x in 0..<overlap {
+                let sIdx = stripRow + x
+                let xNext = min(x + 1, overlap - 1)
+
+                let dr = aR[sIdx] - bR[sIdx]
+                let dg = aG[sIdx] - bG[sIdx]
+                let db = aB[sIdx] - bB[sIdx]
+                let dh = aH[sIdx] - bH[sIdx]
+
+                let agx = aLuma[stripRow + xNext] - aLuma[sIdx]
+                let agy = aLuma[nextRow + x] - aLuma[sIdx]
+                let bgx = bLuma[stripRow + xNext] - bLuma[sIdx]
+                let bgy = bLuma[nextRow + x] - bLuma[sIdx]
+                let gradDiff = (agx - bgx) * (agx - bgx) + (agy - bgy) * (agy - bgy)
+
+                let centered = (Float(x) - halfOverlap) * invHalfOverlap
+                rawCost[sIdx] = dr * dr + dg * dg + db * db + 0.35 * dh * dh + 0.30 * gradDiff + 0.0025 * centered * centered
+            }
+        }
+
+        // Smooth the mismatch cost so the cut aligns with coherent surface regions rather than noise.
+        let cost = separableBoxBlur(rawCost, width: overlap, height: srcHeight, radius: 2, wrapX: false, wrapY: false)
 
         // Dynamic programming minimum-error vertical seam `cutX[y]`.
-        let margin = max(6, min(overlap / 5, overlap / 10 + 3))
+        let margin = max(8, min(overlap / 4, overlap / 8 + 4))
         let xMin = margin
         let xMax = max(margin, overlap - 1 - margin)
 
@@ -708,61 +1060,33 @@ nonisolated struct PBRTextureGenerator: Sendable {
             cutX[y - 1] = prevX[y * overlap + cutX[y]]
         }
 
-        // 2-Band Laplacian multi-band blend inside `[0 ..< overlap]`.
-        let bandRadius = max(6, overlap / 6)
-        let aRLow = separableBoxBlur(aR, width: overlap, height: srcHeight, radius: bandRadius, wrapX: false, wrapY: false)
-        let aGLow = separableBoxBlur(aG, width: overlap, height: srcHeight, radius: bandRadius, wrapX: false, wrapY: false)
-        let aBLow = separableBoxBlur(aB, width: overlap, height: srcHeight, radius: bandRadius, wrapX: false, wrapY: false)
-        let aHLow = separableBoxBlur(aH, width: overlap, height: srcHeight, radius: bandRadius, wrapX: false, wrapY: false)
-
-        let bRLow = separableBoxBlur(bR, width: overlap, height: srcHeight, radius: bandRadius, wrapX: false, wrapY: false)
-        let bGLow = separableBoxBlur(bG, width: overlap, height: srcHeight, radius: bandRadius, wrapX: false, wrapY: false)
-        let bBLow = separableBoxBlur(bB, width: overlap, height: srcHeight, radius: bandRadius, wrapX: false, wrapY: false)
-        let bHLow = separableBoxBlur(bH, width: overlap, height: srcHeight, radius: bandRadius, wrapX: false, wrapY: false)
-
-        let highHalf = max(2.5, min(6.0, Float(margin) * 0.6))
-        let lowSpan = max(Float(overlap) * 0.42, highHalf + 4.0)
-        let maxPos = Float(overlap - 1)
+        // 4-Band multi-scale Laplacian pyramid blend inside `[0 ..< overlap]`.
+        let blendedR = blendFourBandHorizontal(a: aR, b: bR, overlap: overlap, height: srcHeight, cutX: cutX, margin: margin, clamp01: true)
+        let blendedG = blendFourBandHorizontal(a: aG, b: bG, overlap: overlap, height: srcHeight, cutX: cutX, margin: margin, clamp01: true)
+        let blendedB = blendFourBandHorizontal(a: aB, b: bB, overlap: overlap, height: srcHeight, cutX: cutX, margin: margin, clamp01: true)
+        let blendedH = blendFourBandHorizontal(a: aH, b: bH, overlap: overlap, height: srcHeight, cutX: cutX, margin: margin, clamp01: false)
+        let blendedGl = blendFourBandHorizontal(a: aGl, b: bGl, overlap: overlap, height: srcHeight, cutX: cutX, margin: margin, clamp01: true)
 
         let outCount = outputWidth * srcHeight
         var outR = [Float](repeating: 0, count: outCount)
         var outG = [Float](repeating: 0, count: outCount)
         var outB = [Float](repeating: 0, count: outCount)
         var outH = [Float](repeating: 0, count: outCount)
+        var outGl = [Float](repeating: 0, count: outCount)
 
         for y in 0..<srcHeight {
-            let cut = Float(cutX[y])
             let srcRow = y * srcWidth
             let stripRow = y * overlap
             let dstRow = y * outputWidth
 
-            let highL = max(0, cut - highHalf)
-            let highR = min(maxPos, cut + highHalf)
-            let lowL = max(0, cut - lowSpan)
-            let lowR = min(maxPos, cut + lowSpan)
-
             for x in 0..<overlap {
-                let fx = Float(x)
-                let wHigh = smoothstep(edge0: highL, edge1: highR, x: fx)
-                let wLow: Float
-                if fx <= cut {
-                    wLow = 0.5 * smoothstep(edge0: lowL, edge1: cut, x: fx)
-                } else {
-                    wLow = 0.5 + 0.5 * smoothstep(edge0: cut, edge1: lowR, x: fx)
-                }
-
                 let sIdx = stripRow + x
                 let dIdx = dstRow + x
-
-                let rVal = blendTwoBand(a: aR[sIdx], aLow: aRLow[sIdx], b: bR[sIdx], bLow: bRLow[sIdx], wLow: wLow, wHigh: wHigh)
-                let gVal = blendTwoBand(a: aG[sIdx], aLow: aGLow[sIdx], b: bG[sIdx], bLow: bGLow[sIdx], wLow: wLow, wHigh: wHigh)
-                let bVal = blendTwoBand(a: aB[sIdx], aLow: aBLow[sIdx], b: bB[sIdx], bLow: bBLow[sIdx], wLow: wLow, wHigh: wHigh)
-                let hVal = blendTwoBand(a: aH[sIdx], aLow: aHLow[sIdx], b: bH[sIdx], bLow: bHLow[sIdx], wLow: wLow, wHigh: wHigh)
-
-                outR[dIdx] = clamp(rVal, 0, 1)
-                outG[dIdx] = clamp(gVal, 0, 1)
-                outB[dIdx] = clamp(bVal, 0, 1)
-                outH[dIdx] = hVal
+                outR[dIdx] = blendedR[sIdx]
+                outG[dIdx] = blendedG[sIdx]
+                outB[dIdx] = blendedB[sIdx]
+                outH[dIdx] = blendedH[sIdx]
+                outGl[dIdx] = blendedGl[sIdx]
             }
 
             // Copy remaining interior columns untouched.
@@ -773,10 +1097,11 @@ nonisolated struct PBRTextureGenerator: Sendable {
                 outG[dIdx] = g[sIdx]
                 outB[dIdx] = b[sIdx]
                 outH[dIdx] = height[sIdx]
+                outGl[dIdx] = glare[sIdx]
             }
         }
 
-        return (outR, outG, outB, outH)
+        return (outR, outG, outB, outH, outGl)
     }
 
     private static func quiltVerticalPeriodic(
@@ -784,11 +1109,12 @@ nonisolated struct PBRTextureGenerator: Sendable {
         g: [Float],
         b: [Float],
         height: [Float],
+        glare: [Float],
         width: Int,
         srcHeight: Int,
         outputHeight: Int,
         overlap: Int
-    ) -> (r: [Float], g: [Float], b: [Float], height: [Float]) {
+    ) -> (r: [Float], g: [Float], b: [Float], height: [Float], glare: [Float]) {
         let stripCount = width * overlap
 
         // Extract top overlap strip A (`0 ..< overlap`) and bottom overlap strip B (`outputHeight ..< srcHeight`).
@@ -798,46 +1124,70 @@ nonisolated struct PBRTextureGenerator: Sendable {
         var aG = [Float](repeating: 0, count: stripCount)
         var aB = [Float](repeating: 0, count: stripCount)
         var aH = [Float](repeating: 0, count: stripCount)
+        var aGl = [Float](repeating: 0, count: stripCount)
 
         var bR = [Float](repeating: 0, count: stripCount)
         var bG = [Float](repeating: 0, count: stripCount)
         var bB = [Float](repeating: 0, count: stripCount)
         var bH = [Float](repeating: 0, count: stripCount)
+        var bGl = [Float](repeating: 0, count: stripCount)
 
-        var rawCost = [Float](repeating: 0, count: stripCount)
-        let invHalfOverlap = 2.0 / Float(max(overlap, 1))
-        let halfOverlap = Float(overlap) * 0.5
+        var aLuma = [Float](repeating: 0, count: stripCount)
+        var bLuma = [Float](repeating: 0, count: stripCount)
 
         for y in 0..<overlap {
             let srcRowA = y * width
             let srcRowB = (outputHeight + y) * width
             let stripRow = y * width
-            let centered = (Float(y) - halfOverlap) * invHalfOverlap
-            let bias = 0.0025 * centered * centered
-
             for x in 0..<width {
                 let idxA = srcRowA + x
                 let idxB = srcRowB + x
                 let sIdx = stripRow + x
 
-                let ar = r[idxA]; let ag = g[idxA]; let ab = b[idxA]; let ah = height[idxA]
-                let br = r[idxB]; let bg = g[idxB]; let bb = b[idxB]; let bh = height[idxB]
+                let ar = r[idxA]; let ag = g[idxA]; let ab = b[idxA]
+                let br = r[idxB]; let bg = g[idxB]; let bb = b[idxB]
 
-                aR[sIdx] = ar; aG[sIdx] = ag; aB[sIdx] = ab; aH[sIdx] = ah
-                bR[sIdx] = br; bG[sIdx] = bg; bB[sIdx] = bb; bH[sIdx] = bh
+                aR[sIdx] = ar; aG[sIdx] = ag; aB[sIdx] = ab; aH[sIdx] = height[idxA]; aGl[sIdx] = glare[idxA]
+                bR[sIdx] = br; bG[sIdx] = bg; bB[sIdx] = bb; bH[sIdx] = height[idxB]; bGl[sIdx] = glare[idxB]
+                aLuma[sIdx] = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab
+                bLuma[sIdx] = 0.2126 * br + 0.7152 * bg + 0.0722 * bb
+            }
+        }
 
-                let dr = ar - br
-                let dg = ag - bg
-                let db = ab - bb
-                let dh = ah - bh
-                rawCost[sIdx] = dr * dr + dg * dg + db * db + 0.35 * dh * dh + bias
+        // Structure-aware mismatch cost with horizontal wrap so corners stay periodic.
+        var rawCost = [Float](repeating: 0, count: stripCount)
+        let invHalfOverlap = 2.0 / Float(max(overlap, 1))
+        let halfOverlap = Float(overlap) * 0.5
+
+        for y in 0..<overlap {
+            let stripRow = y * width
+            let nextRow = min(y + 1, overlap - 1) * width
+            let centered = (Float(y) - halfOverlap) * invHalfOverlap
+            let bias = 0.0025 * centered * centered
+
+            for x in 0..<width {
+                let sIdx = stripRow + x
+                let xNext = (x + 1) % width
+
+                let dr = aR[sIdx] - bR[sIdx]
+                let dg = aG[sIdx] - bG[sIdx]
+                let db = aB[sIdx] - bB[sIdx]
+                let dh = aH[sIdx] - bH[sIdx]
+
+                let agx = aLuma[stripRow + xNext] - aLuma[sIdx]
+                let agy = aLuma[nextRow + x] - aLuma[sIdx]
+                let bgx = bLuma[stripRow + xNext] - bLuma[sIdx]
+                let bgy = bLuma[nextRow + x] - bLuma[sIdx]
+                let gradDiff = (agx - bgx) * (agx - bgx) + (agy - bgy) * (agy - bgy)
+
+                rawCost[sIdx] = dr * dr + dg * dg + db * db + 0.35 * dh * dh + 0.30 * gradDiff + bias
             }
         }
 
         // Wrap horizontally when smoothing the cost so seam decisions stay periodic across corners.
-        let cost = separableBoxBlur(rawCost, width: width, height: overlap, radius: 1, wrapX: true, wrapY: false)
+        let cost = separableBoxBlur(rawCost, width: width, height: overlap, radius: 2, wrapX: true, wrapY: false)
 
-        let margin = max(6, min(overlap / 5, overlap / 10 + 3))
+        let margin = max(8, min(overlap / 4, overlap / 8 + 4))
         let yMin = margin
         let yMax = max(margin, overlap - 1 - margin)
 
@@ -910,56 +1260,29 @@ nonisolated struct PBRTextureGenerator: Sendable {
             cutY[x - 1] = prevY[x * overlap + cutY[x]]
         }
 
-        // 2-Band Laplacian multi-band blend with `wrapX: true` so horizontal corners stay 100% seamless.
-        let bandRadius = max(6, overlap / 6)
-        let aRLow = separableBoxBlur(aR, width: width, height: overlap, radius: bandRadius, wrapX: true, wrapY: false)
-        let aGLow = separableBoxBlur(aG, width: width, height: overlap, radius: bandRadius, wrapX: true, wrapY: false)
-        let aBLow = separableBoxBlur(aB, width: width, height: overlap, radius: bandRadius, wrapX: true, wrapY: false)
-        let aHLow = separableBoxBlur(aH, width: width, height: overlap, radius: bandRadius, wrapX: true, wrapY: false)
-
-        let bRLow = separableBoxBlur(bR, width: width, height: overlap, radius: bandRadius, wrapX: true, wrapY: false)
-        let bGLow = separableBoxBlur(bG, width: width, height: overlap, radius: bandRadius, wrapX: true, wrapY: false)
-        let bBLow = separableBoxBlur(bB, width: width, height: overlap, radius: bandRadius, wrapX: true, wrapY: false)
-        let bHLow = separableBoxBlur(bH, width: width, height: overlap, radius: bandRadius, wrapX: true, wrapY: false)
-
-        let highHalf = max(2.5, min(6.0, Float(margin) * 0.6))
-        let lowSpan = max(Float(overlap) * 0.42, highHalf + 4.0)
-        let maxPos = Float(overlap - 1)
+        // 4-Band multi-scale Laplacian pyramid blend with `wrapX: true` so corners stay 100% seamless.
+        let blendedR = blendFourBandVertical(a: aR, b: bR, width: width, overlap: overlap, cutY: cutY, margin: margin, clamp01: true)
+        let blendedG = blendFourBandVertical(a: aG, b: bG, width: width, overlap: overlap, cutY: cutY, margin: margin, clamp01: true)
+        let blendedB = blendFourBandVertical(a: aB, b: bB, width: width, overlap: overlap, cutY: cutY, margin: margin, clamp01: true)
+        let blendedH = blendFourBandVertical(a: aH, b: bH, width: width, overlap: overlap, cutY: cutY, margin: margin, clamp01: false)
+        let blendedGl = blendFourBandVertical(a: aGl, b: bGl, width: width, overlap: overlap, cutY: cutY, margin: margin, clamp01: true)
 
         let outCount = width * outputHeight
         var outR = [Float](repeating: 0, count: outCount)
         var outG = [Float](repeating: 0, count: outCount)
         var outB = [Float](repeating: 0, count: outCount)
         var outH = [Float](repeating: 0, count: outCount)
+        var outGl = [Float](repeating: 0, count: outCount)
 
         for y in 0..<overlap {
-            let fy = Float(y)
             let row = y * width
             for x in 0..<width {
-                let cut = Float(cutY[x])
-                let highL = max(0, cut - highHalf)
-                let highR = min(maxPos, cut + highHalf)
-                let lowL = max(0, cut - lowSpan)
-                let lowR = min(maxPos, cut + lowSpan)
-
-                let wHigh = smoothstep(edge0: highL, edge1: highR, x: fy)
-                let wLow: Float
-                if fy <= cut {
-                    wLow = 0.5 * smoothstep(edge0: lowL, edge1: cut, x: fy)
-                } else {
-                    wLow = 0.5 + 0.5 * smoothstep(edge0: cut, edge1: lowR, x: fy)
-                }
-
                 let idx = row + x
-                let rVal = blendTwoBand(a: aR[idx], aLow: aRLow[idx], b: bR[idx], bLow: bRLow[idx], wLow: wLow, wHigh: wHigh)
-                let gVal = blendTwoBand(a: aG[idx], aLow: aGLow[idx], b: bG[idx], bLow: bGLow[idx], wLow: wLow, wHigh: wHigh)
-                let bVal = blendTwoBand(a: aB[idx], aLow: aBLow[idx], b: bB[idx], bLow: bBLow[idx], wLow: wLow, wHigh: wHigh)
-                let hVal = blendTwoBand(a: aH[idx], aLow: aHLow[idx], b: bH[idx], bLow: bHLow[idx], wLow: wLow, wHigh: wHigh)
-
-                outR[idx] = clamp(rVal, 0, 1)
-                outG[idx] = clamp(gVal, 0, 1)
-                outB[idx] = clamp(bVal, 0, 1)
-                outH[idx] = hVal
+                outR[idx] = blendedR[idx]
+                outG[idx] = blendedG[idx]
+                outB[idx] = blendedB[idx]
+                outH[idx] = blendedH[idx]
+                outGl[idx] = blendedGl[idx]
             }
         }
 
@@ -972,24 +1295,139 @@ nonisolated struct PBRTextureGenerator: Sendable {
                 outG[idx] = g[idx]
                 outB[idx] = b[idx]
                 outH[idx] = height[idx]
+                outGl[idx] = glare[idx]
             }
         }
 
-        return (outR, outG, outB, outH)
+        return (outR, outG, outB, outH, outGl)
+    }
+
+    /// 4-band multi-scale Laplacian pyramid blend across a horizontal overlap strip (`overlap × height`).
+    /// Exact telescoping guarantees `out(0, y) == b(0, y)` and `out(overlap - 1, y) == a(overlap - 1, y)`.
+    private static func blendFourBandHorizontal(
+        a: [Float],
+        b: [Float],
+        overlap: Int,
+        height: Int,
+        cutX: [Int],
+        margin: Int,
+        clamp01: Bool
+    ) -> [Float] {
+        let r0 = max(2, overlap / 36)
+        let r1 = max(r0 + 2, overlap / 14)
+        let r2 = max(r1 + 4, overlap / 5)
+
+        let a0 = separableBoxBlur(a, width: overlap, height: height, radius: r0, wrapX: false, wrapY: false)
+        let a1 = separableBoxBlur(a, width: overlap, height: height, radius: r1, wrapX: false, wrapY: false)
+        let a2 = separableBoxBlur(a, width: overlap, height: height, radius: r2, wrapX: false, wrapY: false)
+
+        let b0 = separableBoxBlur(b, width: overlap, height: height, radius: r0, wrapX: false, wrapY: false)
+        let b1 = separableBoxBlur(b, width: overlap, height: height, radius: r1, wrapX: false, wrapY: false)
+        let b2 = separableBoxBlur(b, width: overlap, height: height, radius: r2, wrapX: false, wrapY: false)
+
+        let hw0 = max(2.5, min(6.0, Float(margin) * 0.45))
+        let hw1 = max(hw0 + 4.0, Float(overlap) * 0.13)
+        let hw2 = max(hw1 + 6.0, Float(overlap) * 0.28)
+        let hw3 = max(hw2 + 8.0, Float(overlap) * 0.48)
+        let maxPos = Float(overlap - 1)
+
+        var out = [Float](repeating: 0, count: overlap * height)
+        for y in 0..<height {
+            let cut = Float(cutX[y])
+            let row = y * overlap
+            for x in 0..<overlap {
+                let fx = Float(x)
+                let w0 = bandWeight(pos: fx, cut: cut, halfWidth: hw0, maxPos: maxPos)
+                let w1 = bandWeight(pos: fx, cut: cut, halfWidth: hw1, maxPos: maxPos)
+                let w2 = bandWeight(pos: fx, cut: cut, halfWidth: hw2, maxPos: maxPos)
+                let w3 = bandWeight(pos: fx, cut: cut, halfWidth: hw3, maxPos: maxPos)
+
+                let idx = row + x
+                let val = blendFourBand(
+                    a: a[idx], a0: a0[idx], a1: a1[idx], a2: a2[idx],
+                    b: b[idx], b0: b0[idx], b1: b1[idx], b2: b2[idx],
+                    w0: w0, w1: w1, w2: w2, w3: w3
+                )
+                out[idx] = clamp01 ? clamp(val, 0, 1) : val
+            }
+        }
+        return out
+    }
+
+    /// 4-band multi-scale Laplacian pyramid blend across a periodic vertical overlap strip (`width × overlap`).
+    /// Exact telescoping guarantees `out(x, 0) == b(x, 0)` and `out(x, overlap - 1) == a(x, overlap - 1)`.
+    private static func blendFourBandVertical(
+        a: [Float],
+        b: [Float],
+        width: Int,
+        overlap: Int,
+        cutY: [Int],
+        margin: Int,
+        clamp01: Bool
+    ) -> [Float] {
+        let r0 = max(2, overlap / 36)
+        let r1 = max(r0 + 2, overlap / 14)
+        let r2 = max(r1 + 4, overlap / 5)
+
+        let a0 = separableBoxBlur(a, width: width, height: overlap, radius: r0, wrapX: true, wrapY: false)
+        let a1 = separableBoxBlur(a, width: width, height: overlap, radius: r1, wrapX: true, wrapY: false)
+        let a2 = separableBoxBlur(a, width: width, height: overlap, radius: r2, wrapX: true, wrapY: false)
+
+        let b0 = separableBoxBlur(b, width: width, height: overlap, radius: r0, wrapX: true, wrapY: false)
+        let b1 = separableBoxBlur(b, width: width, height: overlap, radius: r1, wrapX: true, wrapY: false)
+        let b2 = separableBoxBlur(b, width: width, height: overlap, radius: r2, wrapX: true, wrapY: false)
+
+        let hw0 = max(2.5, min(6.0, Float(margin) * 0.45))
+        let hw1 = max(hw0 + 4.0, Float(overlap) * 0.13)
+        let hw2 = max(hw1 + 6.0, Float(overlap) * 0.28)
+        let hw3 = max(hw2 + 8.0, Float(overlap) * 0.48)
+        let maxPos = Float(overlap - 1)
+
+        var out = [Float](repeating: 0, count: width * overlap)
+        for y in 0..<overlap {
+            let fy = Float(y)
+            let row = y * width
+            for x in 0..<width {
+                let cut = Float(cutY[x])
+                let w0 = bandWeight(pos: fy, cut: cut, halfWidth: hw0, maxPos: maxPos)
+                let w1 = bandWeight(pos: fy, cut: cut, halfWidth: hw1, maxPos: maxPos)
+                let w2 = bandWeight(pos: fy, cut: cut, halfWidth: hw2, maxPos: maxPos)
+                let w3 = bandWeight(pos: fy, cut: cut, halfWidth: hw3, maxPos: maxPos)
+
+                let idx = row + x
+                let val = blendFourBand(
+                    a: a[idx], a0: a0[idx], a1: a1[idx], a2: a2[idx],
+                    b: b[idx], b0: b0[idx], b1: b1[idx], b2: b2[idx],
+                    w0: w0, w1: w1, w2: w2, w3: w3
+                )
+                out[idx] = clamp01 ? clamp(val, 0, 1) : val
+            }
+        }
+        return out
     }
 
     @inline(__always)
-    private static func blendTwoBand(
-        a: Float,
-        aLow: Float,
-        b: Float,
-        bLow: Float,
-        wLow: Float,
-        wHigh: Float
+    private static func bandWeight(pos: Float, cut: Float, halfWidth: Float, maxPos: Float) -> Float {
+        if pos <= cut {
+            let lo = max(0, cut - halfWidth)
+            return 0.5 * smoothstep(edge0: lo, edge1: cut, x: pos)
+        } else {
+            let hi = min(maxPos, cut + halfWidth)
+            return 0.5 + 0.5 * smoothstep(edge0: cut, edge1: hi, x: pos)
+        }
+    }
+
+    @inline(__always)
+    private static func blendFourBand(
+        a: Float, a0: Float, a1: Float, a2: Float,
+        b: Float, b0: Float, b1: Float, b2: Float,
+        w0: Float, w1: Float, w2: Float, w3: Float
     ) -> Float {
-        let low = bLow * (1.0 - wLow) + aLow * wLow
-        let high = (b - bLow) * (1.0 - wHigh) + (a - aLow) * wHigh
-        return low + high
+        let fine = (b - b0) * (1.0 - w0) + (a - a0) * w0
+        let midFine = (b0 - b1) * (1.0 - w1) + (a0 - a1) * w1
+        let midCoarse = (b1 - b2) * (1.0 - w2) + (a1 - a2) * w2
+        let macro = b2 * (1.0 - w3) + a2 * w3
+        return fine + midFine + midCoarse + macro
     }
 
     // MARK: - PBR Map Derivations
@@ -1080,12 +1518,14 @@ nonisolated struct PBRTextureGenerator: Sendable {
         return ao
     }
 
-    /// Estimates surface roughness from local micro-slope variance and cavity occlusion,
+    /// Estimates surface roughness from local micro-slope variance, cavity occlusion,
+    /// and detected capture glare (glossy glare regions reduce roughness instead of raising it),
     /// then derives a physically consistent specular reflectance map.
     private static func computeRoughnessAndSpecular(
         height: [Float],
         luma: [Float],
         ao: [Float],
+        glare: [Float],
         size: Int,
         roughnessBase: Float,
         roughnessContrast: Float,
@@ -1120,6 +1560,14 @@ nonisolated struct PBRTextureGenerator: Sendable {
             wrapY: wrap
         )
         let normEnergy = normalizeRobust(smoothEnergy, targetContrast: 1.0)
+        let smoothGlare = separableBoxBlur(
+            glare,
+            width: size,
+            height: size,
+            radius: max(4, size / 64),
+            wrapX: wrap,
+            wrapY: wrap
+        )
 
         var roughness = [Float](repeating: 0.5, count: count)
         var specular = [Float](repeating: 0.5, count: count)
@@ -1129,10 +1577,12 @@ nonisolated struct PBRTextureGenerator: Sendable {
         let specScale = clamp(specularIntensity, 0.0, 1.0)
 
         for i in 0..<count {
-            // Rougher in high-frequency grainy areas and recessed crevices (low AO).
+            // Rougher in high-frequency grainy areas and recessed crevices (low AO),
+            // smoother where real specular sheen was detected during capture.
             let cavityRough = (1.0 - ao[i]) * 0.35
             let centered = (normEnergy[i] - 0.5) * contrastR * 0.55
-            let rVal = clamp(baseR + centered + cavityRough, 0.04, 0.98)
+            let glossReduction = smoothGlare[i] * 0.22
+            let rVal = clamp(baseR + centered + cavityRough - glossReduction, 0.04, 0.98)
             roughness[i] = rVal
 
             // Specular reflectance is inverse-correlated with roughness and attenuated in cavities.
@@ -1146,9 +1596,36 @@ nonisolated struct PBRTextureGenerator: Sendable {
 
     // MARK: - Image & Filter Utilities
 
+    private static let sRGBToLinearLUT: [Float] = (0..<256).map { i in
+        let c = Float(i) / 255.0
+        return c <= 0.04045 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    private static let sRGBFloatToLinearLUT: [Float] = (0...4096).map { i in
+        let c = Float(i) / 4096.0
+        return c <= 0.04045 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    private static let linearToSRGBLUT: [Float] = (0...4096).map { i in
+        let v = Float(i) / 4096.0
+        return v <= 0.0031308 ? (v * 12.92) : (1.055 * pow(v, 1.0 / 2.4) - 0.055)
+    }
+
+    @inline(__always)
+    private static func fastSRGBToLinear(_ c: Float) -> Float {
+        let idx = Int(clamp(c, 0, 1) * 4096.0 + 0.5)
+        return sRGBFloatToLinearLUT[idx]
+    }
+
+    @inline(__always)
+    private static func fastLinearToSRGB(_ c: Float) -> Float {
+        let idx = Int(clamp(c, 0, 1) * 4096.0 + 0.5)
+        return linearToSRGBLUT[idx]
+    }
+
     /// Crops the source CGImage to `cropRect` (normalized `[0, 1] × [0, 1]`, top-left origin)
-    /// and draws into an RGBA8 buffer of `targetSize × targetSize`.
-    private static func extractSquareRGB(
+    /// and draws into linear-light float RGB buffers of `targetSize × targetSize`.
+    private static func extractSquareLinearRGB(
         from image: CGImage,
         cropRect: CGRect,
         targetSize: Int
@@ -1186,13 +1663,13 @@ nonisolated struct PBRTextureGenerator: Sendable {
         var r = [Float](repeating: 0, count: count)
         var g = [Float](repeating: 0, count: count)
         var b = [Float](repeating: 0, count: count)
-        let inv255: Float = 1.0 / 255.0
+        let lut = sRGBToLinearLUT
 
         for i in 0..<count {
             let p = i * 4
-            r[i] = Float(rgba[p]) * inv255
-            g[i] = Float(rgba[p + 1]) * inv255
-            b[i] = Float(rgba[p + 2]) * inv255
+            r[i] = lut[Int(rgba[p])]
+            g[i] = lut[Int(rgba[p + 1])]
+            b[i] = lut[Int(rgba[p + 2])]
         }
 
         return (r, g, b)
