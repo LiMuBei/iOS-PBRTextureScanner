@@ -5,6 +5,8 @@ struct AlignmentOverlayView: View {
     let guidance: AlignmentGuidanceManager
     let showDepthOverlay: Bool
     let liveDepthOverlay: CGImage?
+    var stageCoordinateSpaceName: String = "captureStage"
+    var onReticleFrameChange: ((CGRect) -> Void)? = nil
 
     var body: some View {
         GeometryReader { proxy in
@@ -62,6 +64,11 @@ struct AlignmentOverlayView: View {
                     levelReticle(accentColor: accentColor)
                 }
                 .frame(width: squareSide, height: squareSide)
+                .onGeometryChange(for: CGRect.self) { geo in
+                    geo.frame(in: .named(stageCoordinateSpaceName))
+                } action: { newFrame in
+                    onReticleFrameChange?(newFrame)
+                }
                 .allowsHitTesting(false)
 
                 // Guidance status pill anchored just below the capture square.

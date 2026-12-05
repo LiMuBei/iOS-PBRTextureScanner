@@ -172,6 +172,9 @@ nonisolated struct CapturedSurfaceData: Identifiable, Sendable {
     let depthSourceLabel: String
     let captureDate: Date
     let suggestedName: String
+    /// Optional normalized crop rectangle in upright image space (`[0, 1] × [0, 1]`, top-left origin)
+    /// matching the on-screen 1:1 framing reticle at capture time.
+    let normalizedCropRect: CGRect?
 
     var hasSensorDepth: Bool {
         depthField?.isValid == true
@@ -183,7 +186,8 @@ nonisolated struct CapturedSurfaceData: Identifiable, Sendable {
         depthField: DepthField?,
         depthSourceLabel: String,
         captureDate: Date = .now,
-        suggestedName: String? = nil
+        suggestedName: String? = nil,
+        normalizedCropRect: CGRect? = nil
     ) {
         self.id = id
         self.colorImage = colorImage
@@ -191,6 +195,7 @@ nonisolated struct CapturedSurfaceData: Identifiable, Sendable {
         self.depthSourceLabel = depthSourceLabel
         self.captureDate = captureDate
         self.suggestedName = suggestedName ?? Self.defaultName(for: captureDate)
+        self.normalizedCropRect = normalizedCropRect
     }
 
     private static func defaultName(for date: Date) -> String {

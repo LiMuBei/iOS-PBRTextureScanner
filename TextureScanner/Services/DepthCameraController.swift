@@ -21,6 +21,8 @@ private nonisolated final class CameraPipelineState: @unchecked Sendable {
     var wantsDepthOverlay = false
     var lastDepthOverlayTime: CFTimeInterval = 0
     var activeDepthSensorLabel: String = "Photo Depth Estimate"
+    var pendingCaptureSensorCropRect: CGRect?
+    var liveDepthCropRect: CGRect?
 }
 #endif
 
@@ -51,6 +53,9 @@ final class DepthCameraController: NSObject {
     /// Called on the main actor when live streaming depth computes a surface plane reading.
     var onDepthPlaneUpdate: ((DepthPlaneReading) -> Void)?
 
+    /// Queries the live preview layer for the current reticle crop rect in raw sensor space (`[0, 1] × [0, 1]`).
+    @ObservationIgnored var sensorCropRectProvider: (() -> CGRect?)?
+
     #if os(iOS)
     @ObservationIgnored private nonisolated let pipeline = CameraPipelineState()
     @ObservationIgnored private let sessionQueue = DispatchQueue(label: "com.pbrtexture.camera.session", qos: .userInitiated)
@@ -59,6 +64,16 @@ final class DepthCameraController: NSObject {
 
     var session: AVCaptureSession { pipeline.session }
     #endif
+
+    func updateLiveSensorCropRect(_ sensorRect: CGRect?) {
+        #if os(iOS)
+        let uprightRect = sensorRect.flatMap { Self.transformSensorRect($0, applying: .right) }
+        let pipelineRef = pipeline
+        depthQueue.async {
+            pipelineRef.liveDepthCropRect = uprightRect
+        }
+        #endif
+    }
 
     func setShowDepthOverlay(_ show: Bool) {
         showLiveDepthOverlay = show
@@ -171,11 +186,15 @@ final class DepthCameraController: NSObject {
         isCapturing = true
         defer { isCapturing = false }
 
+        let sensorCropRect = sensorCropRectProvider?()
+        updateLiveSensorCropRect(sensorCropRect)
+
         let pipelineRef = pipeline
         return try await withCheckedThrowingContinuation { continuation in
             self.photoContinuation = continuation
             sessionQueue.async { [weak self] in
                 guard let self else { return }
+                pipelineRef.pendingCaptureSensorCropRect = sensorCropRect
                 let settings = AVCapturePhotoSettings()
                 settings.photoQualityPrioritization = .quality
                 if pipelineRef.photoOutput.isDepthDataDeliveryEnabled {
@@ -242,6 +261,50 @@ final class DepthCameraController: NSObject {
             depthField: depthField,
             depthSourceLabel: depthLabel
         )
+    }
+
+    /// Transforms a normalized rect in raw camera sensor space (`[0, 1] × [0, 1]`, top-left origin)
+    /// into upright image space matching `applyingExifOrientation(orientation)`.
+    nonisolated static func transformSensorRect(
+        _ rect: CGRect,
+        applying orientation: CGImagePropertyOrientation
+    ) -> CGRect? {
+        guard rect.minX.isFinite, rect.minY.isFinite,
+              rect.width.isFinite, rect.height.isFinite,
+              rect.width > 0.01, rect.height > 0.01
+        else {
+            return nil
+        }
+
+        let transformed: CGRect
+        switch orientation {
+        case .up:
+            transformed = rect
+        case .upMirrored:
+            transformed = CGRect(x: 1.0 - rect.maxX, y: rect.minY, width: rect.width, height: rect.height)
+        case .down:
+            transformed = CGRect(x: 1.0 - rect.maxX, y: 1.0 - rect.maxY, width: rect.width, height: rect.height)
+        case .downMirrored:
+            transformed = CGRect(x: rect.minX, y: 1.0 - rect.maxY, width: rect.width, height: rect.height)
+        case .leftMirrored:
+            transformed = CGRect(x: rect.minY, y: rect.minX, width: rect.height, height: rect.width)
+        case .right:
+            transformed = CGRect(x: 1.0 - rect.maxY, y: rect.minX, width: rect.height, height: rect.width)
+        case .rightMirrored:
+            transformed = CGRect(x: 1.0 - rect.maxY, y: 1.0 - rect.maxX, width: rect.height, height: rect.width)
+        case .left:
+            transformed = CGRect(x: rect.minY, y: 1.0 - rect.maxX, width: rect.height, height: rect.width)
+        }
+
+        let minX = min(max(transformed.minX, 0.0), 1.0)
+        let minY = min(max(transformed.minY, 0.0), 1.0)
+        let maxX = min(max(transformed.maxX, 0.0), 1.0)
+        let maxY = min(max(transformed.maxY, 0.0), 1.0)
+        let clamped = CGRect(x: minX, y: minY, width: max(0.0, maxX - minX), height: max(0.0, maxY - minY))
+        guard clamped.width > 0.05, clamped.height > 0.05 else {
+            return nil
+        }
+        return clamped
     }
 
     // MARK: - Depth Buffer Extraction
@@ -513,10 +576,17 @@ extension DepthCameraController: AVCapturePhotoCaptureDelegate {
             }
         }
 
+        let sensorCropRect = pipeline.pendingCaptureSensorCropRect
+        pipeline.pendingCaptureSensorCropRect = nil
+        let uprightCropRect = sensorCropRect.flatMap {
+            Self.transformSensorRect($0, applying: exifOrientation)
+        }
+
         let captured = CapturedSurfaceData(
             colorImage: finalColor,
             depthField: depthField,
-            depthSourceLabel: depthLabel
+            depthSourceLabel: depthLabel,
+            normalizedCropRect: uprightCropRect
         )
 
         Task { @MainActor [weak self] in
@@ -541,8 +611,11 @@ extension DepthCameraController: AVCaptureDepthDataOutputDelegate {
         let oriented = depthData.applyingExifOrientation(.right)
         guard let field = Self.extractDepthField(from: oriented) else { return }
 
-        let reading = Self.estimateDepthPlane(from: field)
-        let overlay: CGImage? = pipeline.wantsDepthOverlay ? Self.renderDepthHeatmap(from: field) : nil
+        let cropRect = pipeline.liveDepthCropRect
+        let reading = Self.estimateDepthPlane(from: field, cropRect: cropRect)
+        let overlay: CGImage? = pipeline.wantsDepthOverlay
+            ? Self.renderDepthHeatmap(from: field, cropRect: cropRect)
+            : nil
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -555,13 +628,35 @@ extension DepthCameraController: AVCaptureDepthDataOutputDelegate {
         }
     }
 
-    /// Samples a center patch of the depth map to estimate distance and tilt angle vs camera axis.
-    private nonisolated static func estimateDepthPlane(from field: DepthField) -> DepthPlaneReading? {
+    /// Samples the center patch of the framed surface region to estimate distance and tilt angle vs camera axis.
+    private nonisolated static func estimateDepthPlane(
+        from field: DepthField,
+        cropRect: CGRect?
+    ) -> DepthPlaneReading? {
         let w = field.width
         let h = field.height
-        let cx = w / 2
-        let cy = h / 2
-        let span = max(4, min(w, h) / 6)
+
+        let regionX0: Int
+        let regionY0: Int
+        let regionW: Int
+        let regionH: Int
+        if let cropRect, cropRect.width > 0.05, cropRect.height > 0.05 {
+            regionX0 = max(0, min(w - 1, Int((cropRect.minX * CGFloat(w)).rounded())))
+            regionY0 = max(0, min(h - 1, Int((cropRect.minY * CGFloat(h)).rounded())))
+            let x1 = max(regionX0 + 1, min(w, Int((cropRect.maxX * CGFloat(w)).rounded())))
+            let y1 = max(regionY0 + 1, min(h, Int((cropRect.maxY * CGFloat(h)).rounded())))
+            regionW = x1 - regionX0
+            regionH = y1 - regionY0
+        } else {
+            regionX0 = 0
+            regionY0 = 0
+            regionW = w
+            regionH = h
+        }
+
+        let cx = regionX0 + regionW / 2
+        let cy = regionY0 + regionH / 2
+        let span = max(4, min(regionW, regionH) / 4)
 
         func avgDepth(x0: Int, y0: Int, radius: Int) -> Float? {
             var sum: Float = 0
@@ -588,7 +683,7 @@ extension DepthCameraController: AVCaptureDepthDataOutputDelegate {
             return nil
         }
 
-        // Approximate physical span across the center patch assuming ~60° horizontal FOV.
+        // Approximate physical span across the sampled patch assuming ~60° horizontal FOV.
         let halfPhysicalSpan = zCenter * tan(Float.pi / 6.0) * (Float(span) / Float(max(w / 2, 1)))
         let baseline = max(halfPhysicalSpan * 2.0, 0.02)
 
@@ -607,29 +702,69 @@ extension DepthCameraController: AVCaptureDepthDataOutputDelegate {
         )
     }
 
-    /// Renders a translucent Turbo/Plasma-inspired heatmap of the live depth field.
-    private nonisolated static func renderDepthHeatmap(from field: DepthField) -> CGImage? {
+    /// Renders a translucent Turbo/Plasma-inspired heatmap cropped to the framed reticle region.
+    private nonisolated static func renderDepthHeatmap(
+        from field: DepthField,
+        cropRect: CGRect?
+    ) -> CGImage? {
         let w = field.width
         let h = field.height
-        let range = max(field.maxValidDepth - field.minValidDepth, 0.05)
-        var rgba = [UInt8](repeating: 0, count: w * h * 4)
 
-        for i in 0..<(w * h) {
-            let z = field.values[i]
-            let p = i * 4
-            guard z.isFinite, z > 0.02 else {
-                rgba[p + 3] = 0
-                continue
+        let x0: Int
+        let y0: Int
+        let outW: Int
+        let outH: Int
+        if let cropRect, cropRect.width > 0.05, cropRect.height > 0.05 {
+            x0 = max(0, min(w - 1, Int(floor(cropRect.minX * CGFloat(w)))))
+            y0 = max(0, min(h - 1, Int(floor(cropRect.minY * CGFloat(h)))))
+            let x1 = max(x0 + 1, min(w, Int(ceil(cropRect.maxX * CGFloat(w)))))
+            let y1 = max(y0 + 1, min(h, Int(ceil(cropRect.maxY * CGFloat(h)))))
+            outW = x1 - x0
+            outH = y1 - y0
+        } else {
+            x0 = 0
+            y0 = 0
+            outW = w
+            outH = h
+        }
+
+        var localMin: Float = .greatestFiniteMagnitude
+        var localMax: Float = -.greatestFiniteMagnitude
+        for y in 0..<outH {
+            let srcRow = (y0 + y) * w + x0
+            for x in 0..<outW {
+                let z = field.values[srcRow + x]
+                if z.isFinite, z > 0.02 {
+                    localMin = min(localMin, z)
+                    localMax = max(localMax, z)
+                }
             }
-            // Invert so closer surfaces glow warm cyan/amber and farther areas are deep indigo.
-            let t = 1.0 - min(max((z - field.minValidDepth) / range, 0), 1)
-            let r = min(max(1.5 - abs(4.0 * t - 3.0), 0), 1)
-            let g = min(max(1.5 - abs(4.0 * t - 2.0), 0), 1)
-            let b = min(max(1.5 - abs(4.0 * t - 1.0), 0), 1)
-            rgba[p]     = UInt8(r * 255)
-            rgba[p + 1] = UInt8(g * 255)
-            rgba[p + 2] = UInt8(b * 255)
-            rgba[p + 3] = 170
+        }
+        let minD = localMin.isFinite && localMax > localMin ? localMin : field.minValidDepth
+        let range = max((localMax > localMin ? localMax : field.maxValidDepth) - minD, 0.05)
+
+        var rgba = [UInt8](repeating: 0, count: outW * outH * 4)
+
+        for y in 0..<outH {
+            let srcRow = (y0 + y) * w + x0
+            let dstRow = y * outW
+            for x in 0..<outW {
+                let z = field.values[srcRow + x]
+                let p = (dstRow + x) * 4
+                guard z.isFinite, z > 0.02 else {
+                    rgba[p + 3] = 0
+                    continue
+                }
+                // Invert so closer surfaces glow warm cyan/amber and farther areas are deep indigo.
+                let t = 1.0 - min(max((z - minD) / range, 0), 1)
+                let r = min(max(1.5 - abs(4.0 * t - 3.0), 0), 1)
+                let g = min(max(1.5 - abs(4.0 * t - 2.0), 0), 1)
+                let b = min(max(1.5 - abs(4.0 * t - 1.0), 0), 1)
+                rgba[p]     = UInt8(r * 255)
+                rgba[p + 1] = UInt8(g * 255)
+                rgba[p + 2] = UInt8(b * 255)
+                rgba[p + 3] = 170
+            }
         }
 
         guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
@@ -637,11 +772,11 @@ extension DepthCameraController: AVCaptureDepthDataOutputDelegate {
         else { return nil }
 
         return CGImage(
-            width: w,
-            height: h,
+            width: outW,
+            height: outH,
             bitsPerComponent: 8,
             bitsPerPixel: 32,
-            bytesPerRow: w * 4,
+            bytesPerRow: outW * 4,
             space: cs,
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
             provider: provider,

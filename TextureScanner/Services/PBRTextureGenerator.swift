@@ -55,8 +55,19 @@ nonisolated struct PBRTextureGenerator: Sendable {
 
         try Task.checkCancellation()
 
-        // 1. Center-crop and resample the color photo into float RGB buffers at `workSize`.
-        let rgb = try extractSquareRGB(from: capture.colorImage, targetSize: workSize)
+        // 1. Resolve normalized crop rect (expanded symmetrically by the quilting overlap margin
+        //    when seamless tiling is enabled so the post-quilt output matches the framed reticle)
+        //    and resample the color photo into float RGB buffers at `workSize`.
+        let expansionFactor = CGFloat(workSize) / CGFloat(size)
+        let sampleCropRect = resolvedNormalizedCropRect(
+            for: capture,
+            expansionFactor: expansionFactor
+        )
+        let rgb = try extractSquareRGB(
+            from: capture.colorImage,
+            cropRect: sampleCropRect,
+            targetSize: workSize
+        )
         var rWork = rgb.r
         var gWork = rgb.g
         var bWork = rgb.b
@@ -100,7 +111,11 @@ nonisolated struct PBRTextureGenerator: Sendable {
 
         var heightWork: [Float]
         if let depthField = capture.depthField, depthField.isValid {
-            let detrended = detrendAndResampleDepth(depthField, targetSize: workSize)
+            let detrended = detrendAndResampleDepth(
+                depthField,
+                cropRect: sampleCropRect,
+                targetSize: workSize
+            )
             var smoothDepth = separableBoxBlur(
                 detrended,
                 width: workSize,
@@ -341,16 +356,68 @@ nonisolated struct PBRTextureGenerator: Sendable {
 
     // MARK: - Quadratic Depth Surface Detrending & Resampling
 
+    /// Resolves the normalized `[0, 1] × [0, 1]` crop rectangle in upright image space.
+    /// Uses `capture.normalizedCropRect` when present (live reticle capture) or the centered
+    /// largest 1:1 square otherwise, expanding symmetrically around its center by `expansionFactor`
+    /// while preserving the 1:1 aspect ratio and clamping inside `[0, 1] × [0, 1]`.
+    static func resolvedNormalizedCropRect(
+        for capture: CapturedSurfaceData,
+        expansionFactor: CGFloat
+    ) -> CGRect {
+        let srcW = CGFloat(max(capture.colorImage.width, 1))
+        let srcH = CGFloat(max(capture.colorImage.height, 1))
+
+        let baseRect: CGRect
+        if let rect = capture.normalizedCropRect,
+           rect.minX.isFinite, rect.minY.isFinite,
+           rect.width.isFinite, rect.height.isFinite,
+           rect.width > 0.05, rect.height > 0.05 {
+            baseRect = rect
+        } else {
+            let side = min(srcW, srcH)
+            let nw = side / srcW
+            let nh = side / srcH
+            baseRect = CGRect(x: (1.0 - nw) * 0.5, y: (1.0 - nh) * 0.5, width: nw, height: nh)
+        }
+
+        let factor = max(1.0, expansionFactor)
+        var ew = baseRect.width * factor
+        var eh = baseRect.height * factor
+        if ew > 1.0 || eh > 1.0 {
+            let scale = min(1.0 / max(ew, 1e-6), 1.0 / max(eh, 1e-6))
+            ew *= scale
+            eh *= scale
+        }
+
+        let cx = baseRect.midX
+        let cy = baseRect.midY
+        let ex = min(max(0.0, cx - ew * 0.5), 1.0 - ew)
+        let ey = min(max(0.0, cy - eh * 0.5), 1.0 - eh)
+        return CGRect(x: ex, y: ey, width: ew, height: eh)
+    }
+
     /// Fits a best-fit 2D quadratic surface z(u, v) = c0 + c1*u + c2*v + c3*u² + c4*u*v + c5*v²
-    /// to the center square of the depth map to remove both camera tilt AND radial depth dome
+    /// to the cropped region of the depth map to remove both camera tilt AND radial depth dome
     /// curvature (common in Dual-Wide stereo and LiDAR depth), inverts sign so protrusions are
     /// positive, and bilinearly resamples to `targetSize`.
-    private static func detrendAndResampleDepth(_ depth: DepthField, targetSize: Int) -> [Float] {
+    private static func detrendAndResampleDepth(
+        _ depth: DepthField,
+        cropRect: CGRect,
+        targetSize: Int
+    ) -> [Float] {
         let w = depth.width
         let h = depth.height
-        let side = min(w, h)
-        let xOffset = (w - side) / 2
-        let yOffset = (h - side) / 2
+        let startX = Float(cropRect.minX) * Float(w)
+        let startY = Float(cropRect.minY) * Float(h)
+        let cropW = max(1.0, Float(cropRect.width) * Float(w))
+        let cropH = max(1.0, Float(cropRect.height) * Float(h))
+
+        let ix0 = max(0, min(w - 1, Int(floor(startX))))
+        let iy0 = max(0, min(h - 1, Int(floor(startY))))
+        let ix1 = max(ix0 + 1, min(w, Int(ceil(startX + cropW))))
+        let iy1 = max(iy0 + 1, min(h, Int(ceil(startY + cropH))))
+        let subW = ix1 - ix0
+        let subH = iy1 - iy0
 
         // Accumulate 6x6 symmetric normal equations for least-squares quadratic surface fit.
         var normalMatrix = [[Double]](repeating: [Double](repeating: 0, count: 6), count: 6)
@@ -358,15 +425,16 @@ nonisolated struct PBRTextureGenerator: Sendable {
         var validCount: Double = 0
         var sumZ: Double = 0
 
-        let invSide = 2.0 / Double(max(side - 1, 1))
-        for y in 0..<side {
-            let v = Double(y) * invSide - 1.0
+        let invSubW = 2.0 / Double(max(subW - 1, 1))
+        let invSubH = 2.0 / Double(max(subH - 1, 1))
+        for y in 0..<subH {
+            let v = Double(y) * invSubH - 1.0
             let v2 = v * v
-            let rowStart = (y + yOffset) * w + xOffset
-            for x in 0..<side {
+            let rowStart = (y + iy0) * w + ix0
+            for x in 0..<subW {
                 let z = depth.values[rowStart + x]
                 guard z.isFinite, z > 0.02, z < 15.0 else { continue }
-                let u = Double(x) * invSide - 1.0
+                let u = Double(x) * invSubW - 1.0
                 let zd = Double(z)
                 let basis = [1.0, u, v, u * u, u * v, v2]
                 validCount += 1.0
@@ -390,17 +458,17 @@ nonisolated struct PBRTextureGenerator: Sendable {
         let coeffs = solveLinearSystem(matrix: normalMatrix, rhs: rhs)
             ?? [meanZ, 0, 0, 0, 0, 0]
 
-        // Detrend the cropped square depth field.
-        var detrendedSquare = [Float](repeating: 0, count: side * side)
-        for y in 0..<side {
-            let v = Double(y) * invSide - 1.0
+        // Detrend the cropped depth region.
+        var detrendedSub = [Float](repeating: 0, count: subW * subH)
+        for y in 0..<subH {
+            let v = Double(y) * invSubH - 1.0
             let v2 = v * v
-            let rowStart = (y + yOffset) * w + xOffset
-            let dstRow = y * side
-            for x in 0..<side {
+            let rowStart = (y + iy0) * w + ix0
+            let dstRow = y * subW
+            for x in 0..<subW {
                 let z = depth.values[rowStart + x]
                 if z.isFinite, z > 0.02, z < 15.0 {
-                    let u = Double(x) * invSide - 1.0
+                    let u = Double(x) * invSubW - 1.0
                     let fitZ =
                         coeffs[0]
                         + coeffs[1] * u
@@ -409,33 +477,37 @@ nonisolated struct PBRTextureGenerator: Sendable {
                         + coeffs[4] * u * v
                         + coeffs[5] * v2
                     // Closer points have smaller z -> higher relief -> negate residual.
-                    detrendedSquare[dstRow + x] = Float(fitZ - Double(z))
+                    detrendedSub[dstRow + x] = Float(fitZ - Double(z))
                 } else {
-                    detrendedSquare[dstRow + x] = 0
+                    detrendedSub[dstRow + x] = 0
                 }
             }
         }
 
-        // Bilinearly resample detrended square depth to targetSize x targetSize.
+        // Bilinearly resample the cropped depth region to targetSize x targetSize using pixel-center alignment.
         var output = [Float](repeating: 0, count: targetSize * targetSize)
-        let scale = Float(side - 1) / Float(max(targetSize - 1, 1))
+        let invTarget = 1.0 / Float(max(targetSize, 1))
+        let maxLX = Float(subW - 1)
+        let maxLY = Float(subH - 1)
         for ty in 0..<targetSize {
-            let sy = Float(ty) * scale
-            let y0 = Int(sy)
-            let y1 = min(y0 + 1, side - 1)
-            let fy = sy - Float(y0)
-            let row0 = y0 * side
-            let row1 = y1 * side
+            let sy = startY + (Float(ty) + 0.5) * invTarget * cropH - 0.5
+            let ly = clamp(sy - Float(iy0), 0, maxLY)
+            let y0 = Int(ly)
+            let y1 = min(y0 + 1, subH - 1)
+            let fy = ly - Float(y0)
+            let row0 = y0 * subW
+            let row1 = y1 * subW
             let dstRow = ty * targetSize
 
             for tx in 0..<targetSize {
-                let sx = Float(tx) * scale
-                let x0 = Int(sx)
-                let x1 = min(x0 + 1, side - 1)
-                let fx = sx - Float(x0)
+                let sx = startX + (Float(tx) + 0.5) * invTarget * cropW - 0.5
+                let lx = clamp(sx - Float(ix0), 0, maxLX)
+                let x0 = Int(lx)
+                let x1 = min(x0 + 1, subW - 1)
+                let fx = lx - Float(x0)
 
-                let top = detrendedSquare[row0 + x0] * (1 - fx) + detrendedSquare[row0 + x1] * fx
-                let bottom = detrendedSquare[row1 + x0] * (1 - fx) + detrendedSquare[row1 + x1] * fx
+                let top = detrendedSub[row0 + x0] * (1 - fx) + detrendedSub[row0 + x1] * fx
+                let bottom = detrendedSub[row1 + x0] * (1 - fx) + detrendedSub[row1 + x1] * fx
                 output[dstRow + tx] = top * (1 - fy) + bottom * fy
             }
         }
@@ -1074,22 +1146,22 @@ nonisolated struct PBRTextureGenerator: Sendable {
 
     // MARK: - Image & Filter Utilities
 
-    /// Center-crops the source CGImage to 1:1 square and draws into an RGBA8 buffer of `targetSize`.
+    /// Crops the source CGImage to `cropRect` (normalized `[0, 1] × [0, 1]`, top-left origin)
+    /// and draws into an RGBA8 buffer of `targetSize × targetSize`.
     private static func extractSquareRGB(
         from image: CGImage,
+        cropRect: CGRect,
         targetSize: Int
     ) throws -> (r: [Float], g: [Float], b: [Float]) {
         let srcW = image.width
         let srcH = image.height
-        let side = min(srcW, srcH)
-        let cropRect = CGRect(
-            x: (srcW - side) / 2,
-            y: (srcH - side) / 2,
-            width: side,
-            height: side
-        )
+        let pxX = min(max(0, Int((cropRect.minX * CGFloat(srcW)).rounded())), max(0, srcW - 1))
+        let pxY = min(max(0, Int((cropRect.minY * CGFloat(srcH)).rounded())), max(0, srcH - 1))
+        let pxW = min(max(1, Int((cropRect.width * CGFloat(srcW)).rounded())), srcW - pxX)
+        let pxH = min(max(1, Int((cropRect.height * CGFloat(srcH)).rounded())), srcH - pxY)
+        let pixelCropRect = CGRect(x: pxX, y: pxY, width: pxW, height: pxH)
 
-        let cropped = image.cropping(to: cropRect) ?? image
+        let cropped = image.cropping(to: pixelCropRect) ?? image
         let bytesPerRow = targetSize * 4
         var rgba = [UInt8](repeating: 0, count: targetSize * bytesPerRow)
 

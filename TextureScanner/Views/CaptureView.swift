@@ -12,6 +12,22 @@ struct CaptureView: View {
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var captureError: String?
     @State private var isLoadingSample: Bool = false
+    @State private var previewFrameInStage: CGRect = .zero
+    @State private var reticleFrameInStage: CGRect = .zero
+
+    private let stageCoordinateSpaceName = "captureStage"
+
+    private var reticleRectInPreview: CGRect {
+        guard previewFrameInStage.width > 0, reticleFrameInStage.width > 0 else {
+            return .zero
+        }
+        return CGRect(
+            x: reticleFrameInStage.minX - previewFrameInStage.minX,
+            y: reticleFrameInStage.minY - previewFrameInStage.minY,
+            width: reticleFrameInStage.width,
+            height: reticleFrameInStage.height
+        )
+    }
 
     var body: some View {
         ZStack {
@@ -25,7 +41,9 @@ struct CaptureView: View {
                 AlignmentOverlayView(
                     guidance: guidance,
                     showDepthOverlay: camera.showLiveDepthOverlay,
-                    liveDepthOverlay: camera.liveDepthOverlay
+                    liveDepthOverlay: camera.liveDepthOverlay,
+                    stageCoordinateSpaceName: stageCoordinateSpaceName,
+                    onReticleFrameChange: { reticleFrameInStage = $0 }
                 )
             }
 
@@ -47,6 +65,7 @@ struct CaptureView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
+        .coordinateSpace(name: stageCoordinateSpaceName)
         .task {
             camera.onDepthPlaneUpdate = { reading in
                 guidance.updateDepthPlane(reading)
@@ -87,8 +106,23 @@ struct CaptureView: View {
         switch camera.status {
         case .running:
             #if os(iOS)
-            CameraPreviewView(session: camera.session) { normalizedPoint in
-                camera.focus(at: normalizedPoint)
+            CameraPreviewView(
+                session: camera.session,
+                reticleRectInView: reticleRectInPreview,
+                onTapToFocus: { normalizedPoint in
+                    camera.focus(at: normalizedPoint)
+                },
+                onSensorCropRectChange: { sensorRect in
+                    camera.updateLiveSensorCropRect(sensorRect)
+                },
+                onSensorCropRectProviderReady: { provider in
+                    camera.sensorCropRectProvider = provider
+                }
+            )
+            .onGeometryChange(for: CGRect.self) { geo in
+                geo.frame(in: .named(stageCoordinateSpaceName))
+            } action: { newFrame in
+                previewFrameInStage = newFrame
             }
             .ignoresSafeArea()
             #else
