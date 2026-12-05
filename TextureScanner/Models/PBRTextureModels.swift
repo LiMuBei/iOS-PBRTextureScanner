@@ -96,6 +96,7 @@ nonisolated struct PBRGenerationSettings: Equatable, Codable, Sendable {
     var seamlessBlendWidth: Float = 0.24
     var seamlessLightingBalance: Float = 0.75
     var glareSuppression: Float = 0.65
+    var albedoExposure: Float = 0.0
     var depthWeight: Float = 0.65
     var normalStrength: Float = 2.8
     var bumpContrast: Float = 1.25
@@ -111,6 +112,7 @@ nonisolated struct PBRGenerationSettings: Equatable, Codable, Sendable {
         seamlessBlendWidth: Float = 0.24,
         seamlessLightingBalance: Float = 0.75,
         glareSuppression: Float = 0.65,
+        albedoExposure: Float = 0.0,
         depthWeight: Float = 0.65,
         normalStrength: Float = 2.8,
         bumpContrast: Float = 1.25,
@@ -125,6 +127,7 @@ nonisolated struct PBRGenerationSettings: Equatable, Codable, Sendable {
         self.seamlessBlendWidth = seamlessBlendWidth
         self.seamlessLightingBalance = seamlessLightingBalance
         self.glareSuppression = glareSuppression
+        self.albedoExposure = albedoExposure
         self.depthWeight = depthWeight
         self.normalStrength = normalStrength
         self.bumpContrast = bumpContrast
@@ -143,6 +146,7 @@ nonisolated struct PBRGenerationSettings: Equatable, Codable, Sendable {
         seamlessBlendWidth = try container.decodeIfPresent(Float.self, forKey: .seamlessBlendWidth) ?? defaults.seamlessBlendWidth
         seamlessLightingBalance = try container.decodeIfPresent(Float.self, forKey: .seamlessLightingBalance) ?? defaults.seamlessLightingBalance
         glareSuppression = try container.decodeIfPresent(Float.self, forKey: .glareSuppression) ?? defaults.glareSuppression
+        albedoExposure = try container.decodeIfPresent(Float.self, forKey: .albedoExposure) ?? defaults.albedoExposure
         depthWeight = try container.decodeIfPresent(Float.self, forKey: .depthWeight) ?? defaults.depthWeight
         normalStrength = try container.decodeIfPresent(Float.self, forKey: .normalStrength) ?? defaults.normalStrength
         bumpContrast = try container.decodeIfPresent(Float.self, forKey: .bumpContrast) ?? defaults.bumpContrast

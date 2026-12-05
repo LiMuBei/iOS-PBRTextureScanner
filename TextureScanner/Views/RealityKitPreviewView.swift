@@ -15,7 +15,7 @@ struct RealityKitPreviewView: View {
     @State private var isUpdatingTextures: Bool = false
 
     private var materialCacheKey: String {
-        "\(material.id.uuidString)_\(material.settings.makeSeamless)_\(material.settings.seamlessBlendWidth)_\(material.settings.seamlessLightingBalance)_\(material.settings.glareSuppression)_\(material.settings.normalStrength)_\(material.settings.roughnessBase)_\(material.settings.specularIntensity)_\(material.settings.aoStrength)_\(material.settings.delightStrength)_\(material.settings.depthWeight)_\(material.settings.bumpContrast)_\(tilingRepeat)"
+        "\(material.id.uuidString)_\(material.settings.makeSeamless)_\(material.settings.seamlessBlendWidth)_\(material.settings.seamlessLightingBalance)_\(material.settings.glareSuppression)_\(material.settings.albedoExposure)_\(material.settings.normalStrength)_\(material.settings.roughnessBase)_\(material.settings.specularIntensity)_\(material.settings.aoStrength)_\(material.settings.delightStrength)_\(material.settings.depthWeight)_\(material.settings.bumpContrast)_\(tilingRepeat)"
     }
 
     var body: some View {
@@ -33,21 +33,21 @@ struct RealityKitPreviewView: View {
 
                 // Key directional light controlled by the Light Angle slider.
                 let keyLight = Entity()
-                let keyComponent = DirectionalLightComponent(color: .white, intensity: 6500)
+                let keyComponent = DirectionalLightComponent(color: .white, intensity: 3600)
                 keyLight.components.set(keyComponent)
                 positionKeyLight(keyLight, angleDegrees: lightAngleDegrees)
                 content.add(keyLight)
 
-                // Warm fill point light from opposite lower angle.
+                // Soft fill point light from opposite lower angle.
                 let fillLight = Entity()
-                let fillComponent = PointLightComponent(color: .white, intensity: 1600, attenuationRadius: 4.0)
+                let fillComponent = PointLightComponent(color: .white, intensity: 950, attenuationRadius: 4.0)
                 fillLight.components.set(fillComponent)
                 fillLight.position = [-0.65, -0.35, 0.55]
                 content.add(fillLight)
 
-                // Cool rim light to separate object silhouette and highlight normal edges.
+                // Subtle rim light to separate object silhouette and highlight normal edges.
                 let rimLight = Entity()
-                let rimComponent = PointLightComponent(color: .white, intensity: 2200, attenuationRadius: 4.0)
+                let rimComponent = PointLightComponent(color: .white, intensity: 1400, attenuationRadius: 4.0)
                 rimLight.components.set(rimComponent)
                 rimLight.position = [0.4, 0.55, -0.7]
                 content.add(rimLight)

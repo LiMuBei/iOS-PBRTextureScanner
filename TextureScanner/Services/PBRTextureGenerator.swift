@@ -232,8 +232,10 @@ nonisolated struct PBRTextureGenerator: Sendable {
             luma[i] = 0.2126 * rChan[i] + 0.7152 * gChan[i] + 0.0722 * bChan[i]
         }
 
-        // 5. Medium-scale linear de-lighting (exposure-preserving) to soften residual shadows.
-        if settings.delightStrength > 0.01 {
+        // 5. Medium-scale linear de-lighting (exposure-preserving) & linear photographic EV exposure adjustment.
+        let applyDelight = settings.delightStrength > 0.01
+        let applyExposure = abs(settings.albedoExposure) > 0.005
+        if applyDelight || applyExposure {
             var rLinOut = [Float](repeating: 0, count: count)
             var gLinOut = [Float](repeating: 0, count: count)
             var bLinOut = [Float](repeating: 0, count: count)
@@ -252,45 +254,51 @@ nonisolated struct PBRTextureGenerator: Sendable {
                 preLogSum += log(Double(ll))
             }
 
-            let geomLuma = Float(exp(preLogSum / Double(max(count, 1))))
-            let delightRadius = max(24, size / 8)
-            let lowIllum = separableBoxBlur(
-                linLuma,
-                width: size,
-                height: size,
-                radius: delightRadius,
-                wrapX: wrap,
-                wrapY: wrap
-            )
-            let strength = clamp(settings.delightStrength, 0, 1)
-            var postLogSum: Double = 0
-            for i in 0..<count {
-                let ratio = clamp(geomLuma / max(lowIllum[i], 0.015), 0.45, 2.20)
-                let gain = pow(ratio, strength)
-                let rl = clamp(rLinOut[i] * gain, 0, 1)
-                let gl = clamp(gLinOut[i] * gain, 0, 1)
-                let bl = clamp(bLinOut[i] * gain, 0, 1)
-                rLinOut[i] = rl
-                gLinOut[i] = gl
-                bLinOut[i] = bl
-                let ll = max(1e-4, 0.2126 * rl + 0.7152 * gl + 0.0722 * bl)
-                postLogSum += log(Double(ll))
-            }
-            // Re-anchor geometric mean exposure so de-lighting never brightens or washes out shadows.
-            let postGeomLuma = Float(exp(postLogSum / Double(max(count, 1))))
-            let anchorGain = clamp(geomLuma / max(postGeomLuma, 1e-4), 0.75, 1.33)
-            if abs(anchorGain - 1.0) > 0.002 {
+            if applyDelight {
+                let geomLuma = Float(exp(preLogSum / Double(max(count, 1))))
+                let delightRadius = max(24, size / 8)
+                let lowIllum = separableBoxBlur(
+                    linLuma,
+                    width: size,
+                    height: size,
+                    radius: delightRadius,
+                    wrapX: wrap,
+                    wrapY: wrap
+                )
+                let strength = clamp(settings.delightStrength, 0, 1)
+                var postLogSum: Double = 0
                 for i in 0..<count {
-                    rLinOut[i] = clamp(rLinOut[i] * anchorGain, 0, 1)
-                    gLinOut[i] = clamp(gLinOut[i] * anchorGain, 0, 1)
-                    bLinOut[i] = clamp(bLinOut[i] * anchorGain, 0, 1)
+                    let ratio = clamp(geomLuma / max(lowIllum[i], 0.015), 0.45, 2.20)
+                    let gain = pow(ratio, strength)
+                    let rl = clamp(rLinOut[i] * gain, 0, 1)
+                    let gl = clamp(gLinOut[i] * gain, 0, 1)
+                    let bl = clamp(bLinOut[i] * gain, 0, 1)
+                    rLinOut[i] = rl
+                    gLinOut[i] = gl
+                    bLinOut[i] = bl
+                    let ll = max(1e-4, 0.2126 * rl + 0.7152 * gl + 0.0722 * bl)
+                    postLogSum += log(Double(ll))
+                }
+                // Re-anchor geometric mean exposure so de-lighting never brightens or washes out shadows.
+                let postGeomLuma = Float(exp(postLogSum / Double(max(count, 1))))
+                let anchorGain = clamp(geomLuma / max(postGeomLuma, 1e-4), 0.75, 1.33)
+                if abs(anchorGain - 1.0) > 0.002 {
+                    for i in 0..<count {
+                        rLinOut[i] = clamp(rLinOut[i] * anchorGain, 0, 1)
+                        gLinOut[i] = clamp(gLinOut[i] * anchorGain, 0, 1)
+                        bLinOut[i] = clamp(bLinOut[i] * anchorGain, 0, 1)
+                    }
                 }
             }
 
+            let exposureScale: Float = applyExposure
+                ? pow(2.0, clamp(settings.albedoExposure, -2.0, 1.5))
+                : 1.0
+
             for i in 0..<count {
-                let sr = fastLinearToSRGB(rLinOut[i])
-                let sg = fastLinearToSRGB(gLinOut[i])
-                let sb = fastLinearToSRGB(bLinOut[i])
+                let sr = fastLinearToSRGB(rLinOut[i] * exposureScale)
+                let sg = fastLinearToSRGB(gLinOut[i] * exposureScale)
+                let sb = fastLinearToSRGB(bLinOut[i] * exposureScale)
                 rChan[i] = sr
                 gChan[i] = sg
                 bChan[i] = sb

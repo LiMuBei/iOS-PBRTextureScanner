@@ -557,6 +557,13 @@ struct MaterialStudioView: View {
                 range: 0.0...1.0,
                 format: { "\(Int($0 * 100))%" }
             )
+
+            parameterSlider(
+                title: "Albedo Exposure",
+                value: $settings.albedoExposure,
+                range: -1.5...1.0,
+                format: { String(format: "%+.2f EV", $0) }
+            )
         }
         .padding(14)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
