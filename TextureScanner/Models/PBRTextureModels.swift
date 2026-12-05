@@ -1,0 +1,226 @@
+import CoreGraphics
+import Foundation
+import SwiftUI
+
+/// Standard PBR texture maps compatible with Blender's Principled BSDF and RealityKit.
+nonisolated enum PBRMapType: String, CaseIterable, Identifiable, Codable, Sendable {
+    case diffuse
+    case normal
+    case bump
+    case roughness
+    case specular
+    case ambientOcclusion
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .diffuse: "Diffuse"
+        case .normal: "Normal"
+        case .bump: "Bump"
+        case .roughness: "Roughness"
+        case .specular: "Specular"
+        case .ambientOcclusion: "AO"
+        }
+    }
+
+    var fullTitle: String {
+        switch self {
+        case .diffuse: "Diffuse / Albedo"
+        case .normal: "Normal (OpenGL +Y)"
+        case .bump: "Bump / Height"
+        case .roughness: "Roughness"
+        case .specular: "Specular"
+        case .ambientOcclusion: "Ambient Occlusion"
+        }
+    }
+
+    var blenderSocketHint: String {
+        switch self {
+        case .diffuse: "Base Color (sRGB)"
+        case .normal: "Normal Map → Normal (Non-Color)"
+        case .bump: "Bump / Displacement (Non-Color)"
+        case .roughness: "Roughness (Non-Color)"
+        case .specular: "Specular IOR Level (Non-Color)"
+        case .ambientOcclusion: "Multiply with Base Color (Non-Color)"
+        }
+    }
+
+    var fileSuffix: String {
+        switch self {
+        case .diffuse: "diffuse"
+        case .normal: "normal"
+        case .bump: "bump"
+        case .roughness: "roughness"
+        case .specular: "specular"
+        case .ambientOcclusion: "ao"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .diffuse: "paintpalette"
+        case .normal: "cube.transparent"
+        case .bump: "mountain.2"
+        case .roughness: "sparkles"
+        case .specular: "sun.max"
+        case .ambientOcclusion: "circle.lefthalf.filled"
+        }
+    }
+
+    var isColorData: Bool {
+        self == .diffuse
+    }
+}
+
+nonisolated enum TextureResolution: Int, CaseIterable, Identifiable, Codable, Sendable {
+    case r512 = 512
+    case r1024 = 1024
+    case r2048 = 2048
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .r512: "512 px"
+        case .r1024: "1K"
+        case .r2048: "2K"
+        }
+    }
+}
+
+/// User-configurable parameters controlling PBR map extraction and seamless tiling.
+nonisolated struct PBRGenerationSettings: Equatable, Codable, Sendable {
+    var resolution: TextureResolution = .r1024
+    var makeSeamless: Bool = true
+    var seamlessBlendWidth: Float = 0.24
+    var depthWeight: Float = 0.65
+    var normalStrength: Float = 2.8
+    var bumpContrast: Float = 1.25
+    var roughnessBase: Float = 0.55
+    var roughnessContrast: Float = 0.75
+    var specularIntensity: Float = 0.55
+    var aoStrength: Float = 0.75
+    var delightStrength: Float = 0.35
+}
+
+/// 2D floating-point depth buffer in meters (smaller values = closer to camera).
+nonisolated struct DepthField: Sendable {
+    let width: Int
+    let height: Int
+    /// Row-major depth values in meters; NaN or <= 0 marks invalid samples.
+    let values: [Float]
+    let minValidDepth: Float
+    let maxValidDepth: Float
+
+    var isValid: Bool {
+        width > 4 && height > 4 && values.count == width * height && maxValidDepth > minValidDepth
+    }
+}
+
+/// Raw capture payload combining the camera photo and optional depth sensor data.
+nonisolated struct CapturedSurfaceData: Identifiable, Sendable {
+    let id: UUID
+    let colorImage: CGImage
+    let depthField: DepthField?
+    let depthSourceLabel: String
+    let captureDate: Date
+    let suggestedName: String
+
+    var hasSensorDepth: Bool {
+        depthField?.isValid == true
+    }
+
+    init(
+        id: UUID = UUID(),
+        colorImage: CGImage,
+        depthField: DepthField?,
+        depthSourceLabel: String,
+        captureDate: Date = .now,
+        suggestedName: String? = nil
+    ) {
+        self.id = id
+        self.colorImage = colorImage
+        self.depthField = depthField
+        self.depthSourceLabel = depthSourceLabel
+        self.captureDate = captureDate
+        self.suggestedName = suggestedName ?? Self.defaultName(for: captureDate)
+    }
+
+    private static func defaultName(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmm"
+        return "Surface_\(formatter.string(from: date))"
+    }
+}
+
+/// Generated set of PBR texture maps ready for preview and local device export.
+nonisolated struct GeneratedPBRMaterial: Identifiable, Sendable {
+    let id: UUID
+    var name: String
+    let createdAt: Date
+    let settings: PBRGenerationSettings
+    let maps: [PBRMapType: CGImage]
+    let depthSourceLabel: String
+    var savedDirectoryURL: URL?
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        createdAt: Date = .now,
+        settings: PBRGenerationSettings,
+        maps: [PBRMapType: CGImage],
+        depthSourceLabel: String,
+        savedDirectoryURL: URL? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.createdAt = createdAt
+        self.settings = settings
+        self.maps = maps
+        self.depthSourceLabel = depthSourceLabel
+        self.savedDirectoryURL = savedDirectoryURL
+    }
+}
+
+/// Persisted metadata stored alongside exported PNG maps in `material.json`.
+nonisolated struct SavedMaterialMetadata: Codable, Sendable {
+    let id: UUID
+    let name: String
+    let createdAt: Date
+    let depthSourceLabel: String
+    let settings: PBRGenerationSettings
+    let files: [String: String]
+}
+
+/// Lightweight entry for listing saved PBR materials in the Library view.
+nonisolated struct SavedMaterialSummary: Identifiable, Sendable {
+    let id: UUID
+    let name: String
+    let createdAt: Date
+    let resolution: TextureResolution
+    let isSeamless: Bool
+    let depthSourceLabel: String
+    let directoryURL: URL
+    let thumbnail: CGImage?
+    let metadata: SavedMaterialMetadata
+}
+
+/// Supported 3D mesh shapes in the RealityKit material preview.
+nonisolated enum PreviewMeshShape: String, CaseIterable, Identifiable, Sendable {
+    case sphere = "Sphere"
+    case cube = "Cube"
+    case cylinder = "Cylinder"
+    case plane = "Plane"
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .sphere: "globe"
+        case .cube: "cube"
+        case .cylinder: "cylinder"
+        case .plane: "square"
+        }
+    }
+}
