@@ -94,6 +94,7 @@ nonisolated struct PBRGenerationSettings: Equatable, Codable, Sendable {
     var resolution: TextureResolution = .r1024
     var makeSeamless: Bool = true
     var seamlessBlendWidth: Float = 0.24
+    var seamlessLightingBalance: Float = 0.75
     var depthWeight: Float = 0.65
     var normalStrength: Float = 2.8
     var bumpContrast: Float = 1.25
@@ -102,6 +103,51 @@ nonisolated struct PBRGenerationSettings: Equatable, Codable, Sendable {
     var specularIntensity: Float = 0.55
     var aoStrength: Float = 0.75
     var delightStrength: Float = 0.35
+
+    init(
+        resolution: TextureResolution = .r1024,
+        makeSeamless: Bool = true,
+        seamlessBlendWidth: Float = 0.24,
+        seamlessLightingBalance: Float = 0.75,
+        depthWeight: Float = 0.65,
+        normalStrength: Float = 2.8,
+        bumpContrast: Float = 1.25,
+        roughnessBase: Float = 0.55,
+        roughnessContrast: Float = 0.75,
+        specularIntensity: Float = 0.55,
+        aoStrength: Float = 0.75,
+        delightStrength: Float = 0.35
+    ) {
+        self.resolution = resolution
+        self.makeSeamless = makeSeamless
+        self.seamlessBlendWidth = seamlessBlendWidth
+        self.seamlessLightingBalance = seamlessLightingBalance
+        self.depthWeight = depthWeight
+        self.normalStrength = normalStrength
+        self.bumpContrast = bumpContrast
+        self.roughnessBase = roughnessBase
+        self.roughnessContrast = roughnessContrast
+        self.specularIntensity = specularIntensity
+        self.aoStrength = aoStrength
+        self.delightStrength = delightStrength
+    }
+
+    init(from decoder: any Decoder) throws {
+        let defaults = Self()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        resolution = try container.decodeIfPresent(TextureResolution.self, forKey: .resolution) ?? defaults.resolution
+        makeSeamless = try container.decodeIfPresent(Bool.self, forKey: .makeSeamless) ?? defaults.makeSeamless
+        seamlessBlendWidth = try container.decodeIfPresent(Float.self, forKey: .seamlessBlendWidth) ?? defaults.seamlessBlendWidth
+        seamlessLightingBalance = try container.decodeIfPresent(Float.self, forKey: .seamlessLightingBalance) ?? defaults.seamlessLightingBalance
+        depthWeight = try container.decodeIfPresent(Float.self, forKey: .depthWeight) ?? defaults.depthWeight
+        normalStrength = try container.decodeIfPresent(Float.self, forKey: .normalStrength) ?? defaults.normalStrength
+        bumpContrast = try container.decodeIfPresent(Float.self, forKey: .bumpContrast) ?? defaults.bumpContrast
+        roughnessBase = try container.decodeIfPresent(Float.self, forKey: .roughnessBase) ?? defaults.roughnessBase
+        roughnessContrast = try container.decodeIfPresent(Float.self, forKey: .roughnessContrast) ?? defaults.roughnessContrast
+        specularIntensity = try container.decodeIfPresent(Float.self, forKey: .specularIntensity) ?? defaults.specularIntensity
+        aoStrength = try container.decodeIfPresent(Float.self, forKey: .aoStrength) ?? defaults.aoStrength
+        delightStrength = try container.decodeIfPresent(Float.self, forKey: .delightStrength) ?? defaults.delightStrength
+    }
 }
 
 /// 2D floating-point depth buffer in meters (smaller values = closer to camera).
