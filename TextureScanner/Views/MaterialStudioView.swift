@@ -4,9 +4,9 @@ import SwiftUI
 /// parameter tuning, and local device saving workspace.
 struct MaterialStudioView: View {
     enum PreviewTab: String, CaseIterable, Identifiable {
-        case preview3D = "3D Preview"
-        case map2D = "2D Maps"
-        case tiled2x2 = "2×2 Tile"
+        case preview3D = "3D"
+        case map2D = "2D"
+        case tiled2x2 = "2×2"
 
         var id: String { rawValue }
     }
@@ -119,7 +119,7 @@ struct MaterialStudioView: View {
 
                 bottomActionBar
             }
-            .navigationTitle(isEditableCapture ? "PBR Material Studio" : materialName)
+            .navigationTitle(isEditableCapture ? "Studio" : materialName)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             .sheet(item: $exportFileItem) { item in
@@ -149,7 +149,7 @@ struct MaterialStudioView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 210)
+                    .frame(width: 148)
                 }
             }
         }
@@ -593,6 +593,12 @@ struct MaterialStudioView: View {
             LabeledContent("Seamless", value: material.settings.makeSeamless ? "Yes" : "No")
             LabeledContent("Depth Source", value: material.depthSourceLabel)
             LabeledContent("Created", value: material.createdAt.formatted(date: .abbreviated, time: .shortened))
+
+            Divider()
+
+            Label("Tip: Add your exported folder under Blender › Preferences › File Paths › Asset Libraries to drag-and-drop scanned materials.", systemImage: "cube.transparent")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .font(.subheadline)
         .padding(14)
@@ -646,21 +652,21 @@ struct MaterialStudioView: View {
             Menu {
                 #if os(iOS)
                 Button {
+                    Task { await shareZipPack() }
+                } label: {
+                    Label("Share ZIP Pack…", systemImage: "square.and.arrow.up")
+                }
+
+                Button {
                     Task { await exportZipToCloudFiles() }
                 } label: {
-                    Label("Save ZIP to Cloud / Files…", systemImage: "doc.zipper")
+                    Label("Save ZIP to Files…", systemImage: "doc.zipper")
                 }
 
                 Button {
                     Task { await exportFolderToFiles() }
                 } label: {
                     Label("Save Folder to Files…", systemImage: "folder.badge.plus")
-                }
-
-                Button {
-                    Task { await shareZipPack() }
-                } label: {
-                    Label("Share ZIP Pack…", systemImage: "square.and.arrow.up")
                 }
                 #endif
 

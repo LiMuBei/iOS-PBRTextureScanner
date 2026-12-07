@@ -6,6 +6,7 @@ import SwiftUI
 struct CaptureView: View {
     let store: LocalTextureStore
 
+    @Environment(\.openURL) private var openURL
     @State private var camera = DepthCameraController()
     @State private var guidance = AlignmentGuidanceManager()
     @State private var activeCapture: CapturedSurfaceData?
@@ -140,7 +141,8 @@ struct CaptureView: View {
 
         case .permissionDenied:
             fallbackStage(
-                message: "Camera permission is required to scan surfaces with the iPhone camera and depth sensor. Enable Camera access in Settings, or import a photo below."
+                message: "Camera access is required to scan surfaces with your iPhone camera and depth sensor. Enable access in Settings, or import a photo below.",
+                showOpenSettings: true
             )
 
         case .unavailable(let reason), .error(let reason):
@@ -148,7 +150,7 @@ struct CaptureView: View {
         }
     }
 
-    private func fallbackStage(message: String) -> some View {
+    private func fallbackStage(message: String, showOpenSettings: Bool = false) -> some View {
         VStack(spacing: 22) {
             Image(systemName: "camera.metering.matrix")
                 .font(.system(size: 54))
@@ -165,6 +167,20 @@ struct CaptureView: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 340)
             }
+
+            #if os(iOS)
+            if showOpenSettings, let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                Button {
+                    openURL(settingsURL)
+                } label: {
+                    Label("Open Settings", systemImage: "gear")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.glassProminent)
+            }
+            #endif
 
             // Quick-launch realistic demo surfaces with simulated LiDAR depth maps.
             VStack(spacing: 10) {

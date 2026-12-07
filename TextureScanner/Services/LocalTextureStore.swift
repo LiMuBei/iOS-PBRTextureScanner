@@ -20,8 +20,8 @@ nonisolated enum SyncExportFormat: String, CaseIterable, Identifiable, Sendable 
 
     var hint: String {
         switch self {
-        case .zip: "Best for Google Drive, OneDrive & Proton Drive"
-        case .folder: "Ready for Blender Asset Browser (iCloud / SMB)"
+        case .zip: "Single .zip archive — easy to transfer to any PC"
+        case .folder: "Unpacked folder — ready for Blender Asset Browser (iCloud / SMB)"
         }
     }
 }

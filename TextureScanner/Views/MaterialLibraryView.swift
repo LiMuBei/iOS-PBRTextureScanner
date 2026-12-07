@@ -143,7 +143,7 @@ struct MaterialLibraryView: View {
                     Text(
                         store.hasSyncFolder
                             ? store.syncExportFormat.hint
-                            : "Save to Google Drive, OneDrive, Proton Drive, iCloud Drive, or a Windows SMB share."
+                            : "Auto-sync to iCloud Drive or an SMB PC share. Use Share ZIP for OneDrive, Proton Drive, or Google Drive."
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -265,21 +265,21 @@ struct MaterialLibraryView: View {
             Divider()
 
             Button {
+                Task { await shareZipPack(item) }
+            } label: {
+                Label("Share ZIP Pack…", systemImage: "square.and.arrow.up")
+            }
+
+            Button {
                 Task { await exportZipToCloudFiles(item) }
             } label: {
-                Label("Save ZIP to Cloud / Files…", systemImage: "doc.zipper")
+                Label("Save ZIP to Files…", systemImage: "doc.zipper")
             }
 
             Button {
                 exportFileItem = ExportFileItem(url: item.directoryURL)
             } label: {
                 Label("Save Folder to Files…", systemImage: "folder.badge.plus")
-            }
-
-            Button {
-                Task { await shareZipPack(item) }
-            } label: {
-                Label("Share ZIP Pack…", systemImage: "square.and.arrow.up")
             }
             #endif
 
