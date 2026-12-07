@@ -4,8 +4,30 @@ import ImageIO
 import Observation
 import UniformTypeIdentifiers
 
-/// Manages persisting, listing, loading, and deleting generated PBR texture sets
-/// locally on the device inside `Documents/PBRTextures` (accessible via the Files app).
+/// Format used when mirroring saved PBR materials to a user-selected cloud/Files sync folder.
+nonisolated enum SyncExportFormat: String, CaseIterable, Identifiable, Sendable {
+    case zip = "zip"
+    case folder = "folder"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .zip: "ZIP Archive"
+        case .folder: "Folder"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .zip: "Best for Google Drive, OneDrive & Proton Drive"
+        case .folder: "Ready for Blender Asset Browser (iCloud / SMB)"
+        }
+    }
+}
+
+/// Manages persisting, listing, loading, exporting, and syncing generated PBR texture sets
+/// locally inside `Documents/PBRTextures` and to any user-selected iOS Files / Cloud Drive folder.
 @MainActor
 @Observable
 final class LocalTextureStore {
@@ -13,6 +35,8 @@ final class LocalTextureStore {
     nonisolated enum StoreError: LocalizedError {
         case failedToEncodePNG(PBRMapType)
         case failedToLoadMaps
+        case noSyncFolderConfigured
+        case syncFolderAccessDenied
 
         var errorDescription: String? {
             switch self {
@@ -20,12 +44,37 @@ final class LocalTextureStore {
                 "Could not encode \(mapType.fullTitle) as PNG."
             case .failedToLoadMaps:
                 "Could not load texture maps from saved folder."
+            case .noSyncFolderConfigured:
+                "No cloud or network sync folder is selected."
+            case .syncFolderAccessDenied:
+                "Permission to write to the selected folder expired. Re-select it in the Library tab, or use Save ZIP to Cloud."
             }
         }
     }
 
+    nonisolated struct SaveResult: Sendable {
+        let localDirectoryURL: URL
+        let syncedToFolderName: String?
+        let syncErrorMessage: String?
+    }
+
+    private static let syncBookmarkKey = "TextureScanner.SyncFolderBookmark"
+    private static let syncFolderNameKey = "TextureScanner.SyncFolderName"
+    private static let syncFormatKey = "TextureScanner.SyncExportFormat"
+
     private(set) var savedMaterials: [SavedMaterialSummary] = []
     private(set) var isRefreshing: Bool = false
+    private(set) var syncFolderName: String?
+
+    var syncExportFormat: SyncExportFormat {
+        didSet {
+            UserDefaults.standard.set(syncExportFormat.rawValue, forKey: Self.syncFormatKey)
+        }
+    }
+
+    var hasSyncFolder: Bool {
+        syncFolderName != nil && UserDefaults.standard.data(forKey: Self.syncBookmarkKey) != nil
+    }
 
     let storageDirectoryURL: URL
 
@@ -34,6 +83,13 @@ final class LocalTextureStore {
         let documentsURL = fm.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? fm.temporaryDirectory
         self.storageDirectoryURL = documentsURL.appendingPathComponent(folderName, isDirectory: true)
+        self.syncFolderName = UserDefaults.standard.string(forKey: Self.syncFolderNameKey)
+        if let rawFormat = UserDefaults.standard.string(forKey: Self.syncFormatKey),
+           let parsed = SyncExportFormat(rawValue: rawFormat) {
+            self.syncExportFormat = parsed
+        } else {
+            self.syncExportFormat = .zip
+        }
     }
 
     func initializeAndRefresh() async {
@@ -44,8 +100,47 @@ final class LocalTextureStore {
         await refreshLibrary()
     }
 
-    /// Saves a generated PBR material pack locally as a Blender-ready folder of PNGs + metadata JSON.
-    func save(_ material: GeneratedPBRMaterial) async throws -> URL {
+    // MARK: - Persistent Cloud / SMB Sync Folder
+
+    /// Persists a security-scoped bookmark to a user-chosen folder in iOS Files
+    /// (Google Drive, OneDrive, Proton Drive, iCloud Drive, Dropbox, or Windows/Mac SMB share).
+    func setSyncFolder(_ folderURL: URL) throws {
+        let accessed = folderURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                folderURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        #if os(macOS)
+        let bookmark = try folderURL.bookmarkData(
+            options: [.withSecurityScope],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+        #else
+        let bookmark = try folderURL.bookmarkData(
+            options: [],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+        #endif
+
+        let displayName = folderURL.lastPathComponent.isEmpty ? "Cloud Folder" : folderURL.lastPathComponent
+        UserDefaults.standard.set(bookmark, forKey: Self.syncBookmarkKey)
+        UserDefaults.standard.set(displayName, forKey: Self.syncFolderNameKey)
+        syncFolderName = displayName
+    }
+
+    func clearSyncFolder() {
+        UserDefaults.standard.removeObject(forKey: Self.syncBookmarkKey)
+        UserDefaults.standard.removeObject(forKey: Self.syncFolderNameKey)
+        syncFolderName = nil
+    }
+
+    /// Saves a generated PBR material pack locally, and automatically mirrors it to the
+    /// configured Cloud / Files sync folder when one is set.
+    func save(_ material: GeneratedPBRMaterial) async throws -> SaveResult {
         let rootURL = storageDirectoryURL
 
         let savedURL = try await Task.detached(priority: .userInitiated) {
@@ -53,7 +148,50 @@ final class LocalTextureStore {
         }.value
 
         await refreshLibrary()
-        return savedURL
+
+        guard hasSyncFolder else {
+            return SaveResult(localDirectoryURL: savedURL, syncedToFolderName: nil, syncErrorMessage: nil)
+        }
+
+        do {
+            let folderLabel = try await syncToConfiguredFolder(
+                directoryURL: savedURL,
+                materialName: material.name
+            )
+            return SaveResult(localDirectoryURL: savedURL, syncedToFolderName: folderLabel, syncErrorMessage: nil)
+        } catch {
+            return SaveResult(
+                localDirectoryURL: savedURL,
+                syncedToFolderName: nil,
+                syncErrorMessage: error.localizedDescription
+            )
+        }
+    }
+
+    /// Mirrors an already-saved local material pack into the configured Cloud / Files sync folder.
+    func syncToConfiguredFolder(directoryURL: URL, materialName: String) async throws -> String {
+        guard let bookmarkData = UserDefaults.standard.data(forKey: Self.syncBookmarkKey) else {
+            throw StoreError.noSyncFolderConfigured
+        }
+
+        let format = syncExportFormat
+        let fallbackName = syncFolderName ?? "Cloud Folder"
+
+        let outcome = try await Task.detached(priority: .userInitiated) {
+            try Self.copyPackToBookmarkedFolder(
+                sourceDirectoryURL: directoryURL,
+                materialName: materialName,
+                bookmarkData: bookmarkData,
+                format: format,
+                fallbackFolderName: fallbackName
+            )
+        }.value
+
+        if let refreshed = outcome.refreshedBookmark {
+            UserDefaults.standard.set(refreshed, forKey: Self.syncBookmarkKey)
+        }
+        syncFolderName = outcome.folderName
+        return outcome.folderName
     }
 
     /// Refreshes the list of saved PBR material packs from local device storage.
@@ -88,39 +226,142 @@ final class LocalTextureStore {
         await refreshLibrary()
     }
 
-    /// Returns exported PNG and `.blend` file URLs for ShareLink export, writing temporary files if not yet saved.
-    func prepareShareURLs(for material: GeneratedPBRMaterial) async throws -> [URL] {
-        let safeName = Self.sanitizedFilename(material.name)
+    // MARK: - Cloud / Files Export Helpers
 
-        if let savedDir = material.savedDirectoryURL {
-            let urls = Self.collectExportFileURLs(in: savedDir, safeName: safeName)
-            if !urls.isEmpty {
-                return urls
-            }
+    /// Ensures a material directory exists on disk (using the saved folder or a temporary export folder).
+    func prepareExportFolderURL(for material: GeneratedPBRMaterial) async throws -> URL {
+        if let savedDir = material.savedDirectoryURL,
+           FileManager.default.fileExists(atPath: savedDir.path) {
+            return savedDir
         }
 
         let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PBRShare_\(material.id.uuidString)", isDirectory: true)
-        let savedDir = try await Task.detached(priority: .userInitiated) {
+            .appendingPathComponent("PBRExport_\(material.id.uuidString)", isDirectory: true)
+        return try await Task.detached(priority: .userInitiated) {
             try Self.writeMaterialPack(material, into: tempRoot)
         }.value
-
-        return Self.collectExportFileURLs(in: savedDir, safeName: safeName)
     }
 
-    private nonisolated static func collectExportFileURLs(in directory: URL, safeName: String) -> [URL] {
-        var urls: [URL] = PBRMapType.allCases.compactMap { mapType in
-            let candidate = directory.appendingPathComponent("\(safeName)_\(mapType.fileSuffix).png")
-            return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
-        }
-        let blendCandidate = directory.appendingPathComponent("\(safeName).blend")
-        if FileManager.default.fileExists(atPath: blendCandidate.path) {
-            urls.append(blendCandidate)
-        }
-        return urls
+    /// Packages a generated material (6 PNGs + `.blend` + `material.json`) into a single clean `.zip` file.
+    func prepareExportZipURL(for material: GeneratedPBRMaterial) async throws -> URL {
+        let folderURL = try await prepareExportFolderURL(for: material)
+        let safeName = Self.sanitizedFilename(material.name)
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.createTempZip(fromDirectory: folderURL, safeName: safeName)
+        }.value
+    }
+
+    /// Packages an already-saved library material folder into a single clean `.zip` file.
+    func prepareExportZipURL(for summary: SavedMaterialSummary) async throws -> URL {
+        let folderURL = summary.directoryURL
+        let safeName = Self.sanitizedFilename(summary.name)
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.createTempZip(fromDirectory: folderURL, safeName: safeName)
+        }.value
+    }
+
+    /// Returns the packaged `.zip` URL for ShareLink export (cleaner across AirDrop, Mail, and Cloud Drive apps).
+    func prepareShareURLs(for material: GeneratedPBRMaterial) async throws -> [URL] {
+        let zipURL = try await prepareExportZipURL(for: material)
+        return [zipURL]
     }
 
     // MARK: - Private Storage Helpers
+
+    private nonisolated static func createTempZip(
+        fromDirectory sourceDir: URL,
+        safeName: String
+    ) throws -> URL {
+        let zipRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PBRZipExports", isDirectory: true)
+        let zipURL = zipRoot.appendingPathComponent("\(safeName).zip")
+        try ZipPackager.createZip(
+            fromDirectory: sourceDir,
+            rootFolderName: safeName,
+            to: zipURL
+        )
+        return zipURL
+    }
+
+    private nonisolated static func copyPackToBookmarkedFolder(
+        sourceDirectoryURL: URL,
+        materialName: String,
+        bookmarkData: Data,
+        format: SyncExportFormat,
+        fallbackFolderName: String
+    ) throws -> (folderName: String, refreshedBookmark: Data?) {
+        var isStale = false
+        #if os(macOS)
+        let folderURL = try URL(
+            resolvingBookmarkData: bookmarkData,
+            options: [.withSecurityScope],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )
+        #else
+        let folderURL = try URL(
+            resolvingBookmarkData: bookmarkData,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        )
+        #endif
+
+        guard folderURL.startAccessingSecurityScopedResource() else {
+            throw StoreError.syncFolderAccessDenied
+        }
+        defer { folderURL.stopAccessingSecurityScopedResource() }
+
+        var refreshedBookmark: Data?
+        if isStale {
+            #if os(macOS)
+            refreshedBookmark = try? folderURL.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
+            #else
+            refreshedBookmark = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            #endif
+        }
+
+        let safeName = sanitizedFilename(materialName)
+        let fm = FileManager.default
+        let coordinator = NSFileCoordinator()
+        var coordError: NSError?
+        var copyError: (any Error)?
+
+        switch format {
+        case .zip:
+            let tempZip = try createTempZip(fromDirectory: sourceDirectoryURL, safeName: safeName)
+            let destZip = folderURL.appendingPathComponent("\(safeName).zip")
+            coordinator.coordinate(writingItemAt: destZip, options: .forReplacing, error: &coordError) { targetURL in
+                do {
+                    if fm.fileExists(atPath: targetURL.path) {
+                        try fm.removeItem(at: targetURL)
+                    }
+                    try fm.copyItem(at: tempZip, to: targetURL)
+                } catch {
+                    copyError = error
+                }
+            }
+
+        case .folder:
+            let destFolder = folderURL.appendingPathComponent(safeName, isDirectory: true)
+            coordinator.coordinate(writingItemAt: destFolder, options: .forReplacing, error: &coordError) { targetURL in
+                do {
+                    if fm.fileExists(atPath: targetURL.path) {
+                        try fm.removeItem(at: targetURL)
+                    }
+                    try fm.copyItem(at: sourceDirectoryURL, to: targetURL)
+                } catch {
+                    copyError = error
+                }
+            }
+        }
+
+        if let coordError { throw coordError }
+        if let copyError { throw copyError }
+
+        let displayName = folderURL.lastPathComponent.isEmpty ? fallbackFolderName : folderURL.lastPathComponent
+        return (displayName, refreshedBookmark)
+    }
 
     private nonisolated static func writeMaterialPack(
         _ material: GeneratedPBRMaterial,

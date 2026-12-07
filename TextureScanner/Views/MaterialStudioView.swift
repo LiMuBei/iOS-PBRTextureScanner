@@ -32,8 +32,9 @@ struct MaterialStudioView: View {
     @State private var isSaving: Bool = false
     @State private var saveStatusMessage: String?
     @State private var saveErrorMessage: String?
-    @State private var shareURLs: [URL] = []
-    @State private var isPreparingShare: Bool = false
+    @State private var isPreparingExport: Bool = false
+    @State private var exportFileItem: ExportFileItem?
+    @State private var shareFileItem: ExportFileItem?
 
     private let generator = PBRTextureGenerator()
 
@@ -121,6 +122,19 @@ struct MaterialStudioView: View {
             .navigationTitle(isEditableCapture ? "PBR Material Studio" : materialName)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(item: $exportFileItem) { item in
+                DocumentExportSheet(url: item.url) { exportedURL in
+                    exportFileItem = nil
+                    if let exportedURL {
+                        saveStatusMessage = "Exported \(exportedURL.lastPathComponent) to Files / Cloud Drive"
+                    }
+                }
+                .ignoresSafeArea()
+            }
+            .sheet(item: $shareFileItem) { item in
+                ActivityShareSheet(items: [item.url])
+                    .ignoresSafeArea()
+            }
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -617,9 +631,9 @@ struct MaterialStudioView: View {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
-                            Image(systemName: "square.and.arrow.down")
+                            Image(systemName: store.hasSyncFolder ? "icloud.and.arrow.up" : "square.and.arrow.down")
                         }
-                        Text("Save to Device")
+                        Text(store.hasSyncFolder ? "Save & Sync" : "Save to Device")
                             .fontWeight(.semibold)
                     }
                     .frame(maxWidth: .infinity)
@@ -629,32 +643,52 @@ struct MaterialStudioView: View {
                 .disabled(generatedMaterial == nil || isSaving || isGenerating)
             }
 
-            if !shareURLs.isEmpty {
-                ShareLink(items: shareURLs) {
-                    Label("Share Pack", systemImage: "square.and.arrow.up")
-                        .fontWeight(.semibold)
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.glass)
-            } else {
+            Menu {
+                #if os(iOS)
                 Button {
-                    Task { await prepareExportURLs() }
+                    Task { await exportZipToCloudFiles() }
                 } label: {
-                    HStack(spacing: 6) {
-                        if isPreparingShare {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "square.and.arrow.up")
-                        }
-                        Text("Export")
-                            .fontWeight(.semibold)
-                    }
-                    .padding(.vertical, 6)
+                    Label("Save ZIP to Cloud / Files…", systemImage: "doc.zipper")
                 }
-                .buttonStyle(.glass)
-                .disabled(generatedMaterial == nil || isPreparingShare)
+
+                Button {
+                    Task { await exportFolderToFiles() }
+                } label: {
+                    Label("Save Folder to Files…", systemImage: "folder.badge.plus")
+                }
+
+                Button {
+                    Task { await shareZipPack() }
+                } label: {
+                    Label("Share ZIP Pack…", systemImage: "square.and.arrow.up")
+                }
+                #endif
+
+                if let folderName = store.syncFolderName {
+                    Divider()
+                    Button {
+                        Task { await syncMaterialToCloudFolder() }
+                    } label: {
+                        Label("Sync to \(folderName)", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if isPreparingExport {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    Text("Export")
+                        .fontWeight(.semibold)
+                }
+                .frame(maxWidth: isEditableCapture ? nil : .infinity)
+                .padding(.vertical, 6)
+                .padding(.horizontal, isEditableCapture ? 4 : 0)
             }
+            .buttonStyle(.glass)
+            .disabled(generatedMaterial == nil || isPreparingExport || isGenerating)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -675,7 +709,6 @@ struct MaterialStudioView: View {
         isGenerating = true
         generationError = nil
         saveStatusMessage = nil
-        shareURLs = []
 
         do {
             let result = try await generator.generate(
@@ -693,34 +726,92 @@ struct MaterialStudioView: View {
         isGenerating = false
     }
 
+    private func resolvedMaterialForExport() -> GeneratedPBRMaterial? {
+        guard var material = generatedMaterial else { return nil }
+        let trimmed = materialName.trimmingCharacters(in: .whitespacesAndNewlines)
+        material.name = trimmed.isEmpty ? "Untitled_Material" : trimmed
+        return material
+    }
+
     private func saveMaterialToDevice() async {
-        guard var material = generatedMaterial else { return }
-        material.name = materialName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "Untitled_Material"
-            : materialName
+        guard var material = resolvedMaterialForExport() else { return }
 
         isSaving = true
         saveErrorMessage = nil
         saveStatusMessage = nil
 
         do {
-            let savedDirectoryURL = try await store.save(material)
-            material.savedDirectoryURL = savedDirectoryURL
+            let result = try await store.save(material)
+            material.savedDirectoryURL = result.localDirectoryURL
             generatedMaterial = material
-            shareURLs = try await store.prepareShareURLs(for: material)
-            saveStatusMessage = "Saved 6 PBR maps + Blender file (Files › PBRTextures › \(savedDirectoryURL.lastPathComponent))"
+
+            let localFolder = result.localDirectoryURL.lastPathComponent
+            if let syncedName = result.syncedToFolderName {
+                saveStatusMessage = "Saved locally & synced to \(syncedName) (\(store.syncExportFormat.label))"
+            } else if let syncWarning = result.syncErrorMessage {
+                saveStatusMessage = "Saved on device (Files › PBRTextures › \(localFolder))"
+                saveErrorMessage = "Cloud sync skipped: \(syncWarning)"
+            } else {
+                saveStatusMessage = "Saved 6 PBR maps + Blender file (Files › PBRTextures › \(localFolder))"
+            }
         } catch {
             saveErrorMessage = error.localizedDescription
         }
         isSaving = false
     }
 
-    private func prepareExportURLs() async {
-        guard let material = generatedMaterial else { return }
-        isPreparingShare = true
-        defer { isPreparingShare = false }
+    private func exportZipToCloudFiles() async {
+        guard let material = resolvedMaterialForExport() else { return }
+        isPreparingExport = true
+        saveErrorMessage = nil
+        defer { isPreparingExport = false }
         do {
-            shareURLs = try await store.prepareShareURLs(for: material)
+            let zipURL = try await store.prepareExportZipURL(for: material)
+            exportFileItem = ExportFileItem(url: zipURL)
+        } catch {
+            saveErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func exportFolderToFiles() async {
+        guard let material = resolvedMaterialForExport() else { return }
+        isPreparingExport = true
+        saveErrorMessage = nil
+        defer { isPreparingExport = false }
+        do {
+            let folderURL = try await store.prepareExportFolderURL(for: material)
+            exportFileItem = ExportFileItem(url: folderURL)
+        } catch {
+            saveErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func shareZipPack() async {
+        guard let material = resolvedMaterialForExport() else { return }
+        isPreparingExport = true
+        saveErrorMessage = nil
+        defer { isPreparingExport = false }
+        do {
+            let zipURL = try await store.prepareExportZipURL(for: material)
+            shareFileItem = ExportFileItem(url: zipURL)
+        } catch {
+            saveErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func syncMaterialToCloudFolder() async {
+        guard let material = resolvedMaterialForExport() else { return }
+        isPreparingExport = true
+        saveErrorMessage = nil
+        saveStatusMessage = nil
+        defer { isPreparingExport = false }
+        do {
+            let folderURL = try await store.prepareExportFolderURL(for: material)
+            let destName = try await store.syncToConfiguredFolder(
+                directoryURL: folderURL,
+                materialName: material.name
+            )
+            saveStatusMessage = "Synced \(store.syncExportFormat.label) to \(destName)"
         } catch {
             saveErrorMessage = error.localizedDescription
         }

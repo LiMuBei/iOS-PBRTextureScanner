@@ -6,7 +6,7 @@ Guidance for coding agents working in **TextureScanner** (`iOS-PBRTextureScanner
 
 TextureScanner is a native SwiftUI app (primarily targeting iPhone, with multi-platform Xcode settings for iOS, macOS, and visionOS) that scans flat surfaces using the iPhone camera and LiDAR / Dual-Wide depth sensors and synthesizes 6 Blender- and RealityKit-ready seamless PBR texture maps on device.
 
-- **Zero third-party dependencies**: Built exclusively with Apple frameworks (`SwiftUI`, `Observation`, `AVFoundation`, `CoreMotion`, `CoreGraphics`, `CoreImage`, `ImageIO`, `PhotosUI`, `RealityKit`).
+- **Zero third-party dependencies**: Built exclusively with Apple frameworks (`SwiftUI`, `Observation`, `AVFoundation`, `CoreMotion`, `CoreGraphics`, `CoreImage`, `ImageIO`, `Compression`, `PhotosUI`, `RealityKit`).
 - **Xcode project format**: `TextureScanner.xcodeproj/project.xcproj` uses folder-based target membership for `TextureScanner/` (excluding `Info.plist`). Any `.swift` file placed inside `TextureScanner/` is automatically compiled into the app target; root-level folders such as `Samples/` are not bundled.
 - **Bundle ID**: `name.anlei.TextureScanner`
 
@@ -19,10 +19,10 @@ TextureScanner is a native SwiftUI app (primarily targeting iPhone, with multi-p
 | Capture & Depth | `TextureScanner/Services/DepthCameraController.swift` | `AVCaptureSession` (LiDAR → Dual-Wide → Dual → Triple → Wide), high-res photo + depth capture, live ~10 Hz depth plane & heatmap, EXIF sensor-rect transform, Photos depth import |
 | Alignment | `TextureScanner/Services/AlignmentGuidanceManager.swift` | `CoreMotion` gravity + depth-plane parallel-alignment guidance (`3.5°` tolerance, haptics) |
 | PBR Engine | `TextureScanner/Services/PBRTextureGenerator.swift` | Crop resolution, linear glare suppression, exposure-preserving flat-field/contrast leveling, quadratic depth detrending, 4-band Laplacian pyramid DP quilting, normal/bump/AO/roughness/specular generation |
-| Storage & Blender Export | `TextureScanner/Services/LocalTextureStore.swift`, `BlenderMaterialExporter.swift`, `Resources/PBRMaterialTemplate.blend` | Persists 6 PNGs + patched Blender 5.0+ `.blend` (Asset-marked material + preview sphere) + `material.json` to `Documents/PBRTextures` (Files app & `ShareLink`) |
+| Storage & Cloud Export | `TextureScanner/Services/LocalTextureStore.swift`, `BlenderMaterialExporter.swift`, `ZipPackager.swift`, `Resources/PBRMaterialTemplate.blend` | Persists 6 PNGs + patched Blender 5.0+ `.blend` (Asset-marked material + preview sphere) + `material.json` to `Documents/PBRTextures`, packages clean `.zip` archives, and exports/auto-syncs to iOS Files providers (GDrive, OneDrive, Proton Drive, iCloud, SMB) |
 | Demo Data | `TextureScanner/Services/DemoSurfaceGenerator.swift` | Procedural brick, cobblestone, and oak captures with simulated LiDAR depth |
 | Capture UI | `TextureScanner/Views/CaptureView.swift`, `CameraPreviewView.swift`, `AlignmentOverlayView.swift` | Viewfinder, shared `"captureStage"` coordinate mapping for reticle cropping, spirit-level HUD |
-| Studio & Preview | `TextureScanner/Views/MaterialStudioView.swift`, `RealityKitPreviewView.swift`, `MaterialLibraryView.swift` | Debounced parameter sliders, 3D RealityKit PBR preview, 2D/2×2 map inspectors, saved library grid |
+| Studio & Preview | `TextureScanner/Views/MaterialStudioView.swift`, `RealityKitPreviewView.swift`, `MaterialLibraryView.swift`, `DocumentPickerModifiers.swift` | Debounced parameter sliders, 3D RealityKit PBR preview, 2D/2×2 map inspectors, saved library grid, Cloud/Files export & sync folder picker |
 
 ## Build & Verification Commands
 

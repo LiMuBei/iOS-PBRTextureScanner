@@ -24,7 +24,7 @@ Runs off the main actor on CPU using CoreGraphics with zero external dependencie
 ### Interactive Material Studio & Local Library
 - **3D RealityKit Preview**: Inspect materials in real time on a **Sphere**, **Cube**, **Cylinder**, or **Plane** with orbit camera controls, `1×–3×` UV tiling, and a `360°` studio key light angle slider.
 - **2D Map & 2×2 Tile Inspector**: Inspect each generated map individually with Blender Principled BSDF wiring hints, or verify edge continuity in a `2×2` tiled view with toggleable seam guide lines.
-- **On-Device Storage & Blender Export**: Saves packs as 6 PNGs, a ready-to-open **Blender 5.0+ `<MaterialName>.blend`** (with a UV-unwrapped preview sphere, full Principled BSDF wiring, relative `//` texture links, and **Asset Browser** mark), and `material.json` under `Documents/PBRTextures/<MaterialName>/` — exposed in the iOS **Files** app (`On My iPhone › TextureScanner › PBRTextures`) and shareable via `ShareLink`.
+- **On-Device Storage, Cloud Export & Auto-Sync**: Saves packs as 6 PNGs, a ready-to-open **Blender 5.0+ `<MaterialName>.blend`** (with a UV-unwrapped preview sphere, full Principled BSDF wiring, relative `//` texture links, and **Asset Browser** mark), and `material.json` under `Documents/PBRTextures/<MaterialName>/`. Export directly as a clean **`.zip` archive** or **unpacked folder** to **Google Drive**, **OneDrive**, **Proton Drive**, **Dropbox**, **iCloud Drive**, or a **Windows/Mac SMB share** via the native iOS Files picker—or set a persistent **Auto-Sync Folder** in the Library tab to mirror new scans automatically.
 
 ---
 
@@ -59,15 +59,17 @@ TextureScanner/
 │   ├── AlignmentGuidanceManager.swift   # CoreMotion + depth-plane parallel-alignment guidance & haptics
 │   ├── PBRTextureGenerator.swift        # Linear glare removal, flat-fielding, 4-band pyramid quilting, PBR map derivation
 │   ├── BlenderMaterialExporter.swift    # In-place C-string patcher exporting per-material .blend files
-│   ├── LocalTextureStore.swift          # On-device PNG, .blend & JSON persistence and ShareLink export
+│   ├── ZipPackager.swift                # Zero-dependency cross-platform PKZIP packager (Deflate for .blend/.json)
+│   ├── LocalTextureStore.swift          # On-device storage, ZIP/folder export & security-scoped Cloud/SMB auto-sync
 │   └── DemoSurfaceGenerator.swift       # Procedural brick, cobblestone, and oak surfaces with simulated LiDAR depth
 └── Views/
     ├── CaptureView.swift                # Camera stage, HUD controls, PhotosPicker import, demo sample launcher
     ├── CameraPreviewView.swift          # AVCaptureVideoPreviewLayer with tap-to-focus & sensor-space reticle mapping
     ├── AlignmentOverlayView.swift       # 1:1 framing reticle, spirit-level bubble HUD, live depth overlay
-    ├── MaterialStudioView.swift         # Live parameter tuning, 3D/2D/2×2 preview stage, save & export bar
+    ├── MaterialStudioView.swift         # Live parameter tuning, 3D/2D/2×2 preview stage, save, sync & export bar
     ├── RealityKitPreviewView.swift      # Interactive RealityView PhysicallyBasedMaterial preview
-    └── MaterialLibraryView.swift        # Saved materials grid with 3D re-inspection and deletion
+    ├── DocumentPickerModifiers.swift    # Native iOS Files/Cloud Drive export picker & Share Sheet wrappers
+    └── MaterialLibraryView.swift        # Saved materials grid, Cloud/PC Auto-Sync setup, export & deletion
 ```
 
 ---
