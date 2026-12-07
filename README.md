@@ -1,10 +1,35 @@
 # TextureScanner
 
-A native SwiftUI iOS app for scanning flat real-world surfaces with your iPhone camera and depth sensor (LiDAR or Dual-Wide) to generate **seamless, Blender- and RealityKit-ready Physically Based Rendering (PBR) texture packs** completely on device.
+**Turn real-world surfaces into seamless, Blender- and RealityKit-ready PBR materials directly on your iPhone.**
+
+TextureScanner uses your iPhone's camera and depth sensors (LiDAR or Dual-Wide stereo) to capture flat surfaces—wood, brick, stone, fabric, plaster—and synthesizes a complete set of 6 pixel-aligned Physically Based Rendering (PBR) texture maps plus a ready-to-open **Blender 5.0+ `.blend`** material file completely on device, with zero third-party dependencies.
+
+### Top Features
+- **Guided Parallel Capture & WYSIWYG Cropping**: Real-time spirit-level HUD (`CoreMotion` + live depth-plane normals), distance feedback, optional live depth heatmap, and exact 1:1 reticle cropping.
+- **6 Seamless PBR Maps On Device**: Generates aligned **Diffuse/Albedo**, **Normal (OpenGL `+Y`)**, **Bump/Height**, **Roughness**, **Specular**, and **Ambient Occlusion** PNGs at `512 px`, `1K`, or `2K`.
+- **Lighting-Resilient Seamless Tiling**: Linear-space specular glare removal, exposure-preserving illumination/contrast leveling, and 4-band Laplacian pyramid quilting so tiles wrap cleanly on all four sides.
+- **Interactive 3D & 2×2 Material Studio**: Live RealityKit PBR preview on Sphere, Cube, Cylinder, or Plane meshes with orbiting studio light, plus individual 2D map and 2×2 seam inspectors.
+- **One-Click Blender 5.0+ Export**: Every saved pack includes a patched `<MaterialName>.blend` with a smooth UV preview sphere, Principled BSDF node graph, relative texture links, and **Asset Browser** tagging.
+- **Flexible PC & Cloud Export**: Package as a clean `.zip` or unpacked folder for Google Drive, OneDrive, Proton Drive, iCloud Drive, Share Sheet, or direct auto-sync to a Windows/Mac SMB shared folder.
+
+<div align="center">
+  <table>
+    <tr>
+      <td align="center">
+        <img src="docs/screenshots/capture-hud.png" alt="Guided parallel-surface capture HUD scanning a brick wall" width="290" /><br />
+        <sub><b>Capture HUD</b> — Dual-Wide depth, 1:1 reticle &amp; parallel alignment</sub>
+      </td>
+      <td align="center">
+        <img src="docs/screenshots/material-studio.png" alt="Material Studio 3D RealityKit PBR preview and generated maps" width="290" /><br />
+        <sub><b>Material Studio</b> — Interactive 3D RealityKit preview &amp; 6 PBR maps</sub>
+      </td>
+    </tr>
+  </table>
+</div>
 
 ---
 
-## Features
+## Detailed Capabilities
 
 ### Guided Surface Capture
 - **Automatic Depth Sensor Selection**: Uses `AVFoundation` to capture high-resolution photos paired with synchronized depth data, prioritizing **LiDAR Depth**, then **Dual-Wide**, **Dual-Cam**, **Triple-Cam**, and standard **Wide Camera** (with luminance-based relief estimation when no depth hardware is available).
