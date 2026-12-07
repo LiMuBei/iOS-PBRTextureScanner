@@ -88,14 +88,12 @@ final class LocalTextureStore {
         await refreshLibrary()
     }
 
-    /// Returns PNG file URLs for ShareLink export, writing temporary files if not yet saved.
+    /// Returns exported PNG and `.blend` file URLs for ShareLink export, writing temporary files if not yet saved.
     func prepareShareURLs(for material: GeneratedPBRMaterial) async throws -> [URL] {
+        let safeName = Self.sanitizedFilename(material.name)
+
         if let savedDir = material.savedDirectoryURL {
-            let safeName = Self.sanitizedFilename(material.name)
-            let urls = PBRMapType.allCases.compactMap { mapType -> URL? in
-                let candidate = savedDir.appendingPathComponent("\(safeName)_\(mapType.fileSuffix).png")
-                return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
-            }
+            let urls = Self.collectExportFileURLs(in: savedDir, safeName: safeName)
             if !urls.isEmpty {
                 return urls
             }
@@ -107,11 +105,19 @@ final class LocalTextureStore {
             try Self.writeMaterialPack(material, into: tempRoot)
         }.value
 
-        let safeName = Self.sanitizedFilename(material.name)
-        return PBRMapType.allCases.compactMap { mapType in
-            let url = savedDir.appendingPathComponent("\(safeName)_\(mapType.fileSuffix).png")
-            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        return Self.collectExportFileURLs(in: savedDir, safeName: safeName)
+    }
+
+    private nonisolated static func collectExportFileURLs(in directory: URL, safeName: String) -> [URL] {
+        var urls: [URL] = PBRMapType.allCases.compactMap { mapType in
+            let candidate = directory.appendingPathComponent("\(safeName)_\(mapType.fileSuffix).png")
+            return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
         }
+        let blendCandidate = directory.appendingPathComponent("\(safeName).blend")
+        if FileManager.default.fileExists(atPath: blendCandidate.path) {
+            urls.append(blendCandidate)
+        }
+        return urls
     }
 
     // MARK: - Private Storage Helpers
@@ -133,6 +139,7 @@ final class LocalTextureStore {
         try fm.createDirectory(at: folderURL, withIntermediateDirectories: true)
 
         var fileMap: [String: String] = [:]
+        var typedFileMap: [PBRMapType: String] = [:]
         for mapType in PBRMapType.allCases {
             guard let image = material.maps[mapType] else { continue }
             let filename = "\(safeName)_\(mapType.fileSuffix).png"
@@ -140,6 +147,20 @@ final class LocalTextureStore {
             let pngData = try encodePNG(image: image, mapType: mapType)
             try pngData.write(to: fileURL, options: .atomic)
             fileMap[mapType.rawValue] = filename
+            typedFileMap[mapType] = filename
+        }
+
+        var blendFilename: String?
+        let candidateBlendName = "\(safeName).blend"
+        let blendURL = folderURL.appendingPathComponent(candidateBlendName)
+        if Bundle.main.url(forResource: "PBRMaterialTemplate", withExtension: "blend") != nil {
+            try BlenderMaterialExporter.exportBlendFile(
+                materialName: material.name,
+                safeBaseName: safeName,
+                mapFilenames: typedFileMap,
+                to: blendURL
+            )
+            blendFilename = candidateBlendName
         }
 
         let metadata = SavedMaterialMetadata(
@@ -148,7 +169,8 @@ final class LocalTextureStore {
             createdAt: material.createdAt,
             depthSourceLabel: material.depthSourceLabel,
             settings: material.settings,
-            files: fileMap
+            files: fileMap,
+            blendFile: blendFilename
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

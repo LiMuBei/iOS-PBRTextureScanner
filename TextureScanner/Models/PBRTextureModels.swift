@@ -250,6 +250,36 @@ nonisolated struct SavedMaterialMetadata: Codable, Sendable {
     let depthSourceLabel: String
     let settings: PBRGenerationSettings
     let files: [String: String]
+    let blendFile: String?
+
+    init(
+        id: UUID,
+        name: String,
+        createdAt: Date,
+        depthSourceLabel: String,
+        settings: PBRGenerationSettings,
+        files: [String: String],
+        blendFile: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.createdAt = createdAt
+        self.depthSourceLabel = depthSourceLabel
+        self.settings = settings
+        self.files = files
+        self.blendFile = blendFile
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        depthSourceLabel = try container.decode(String.self, forKey: .depthSourceLabel)
+        settings = try container.decode(PBRGenerationSettings.self, forKey: .settings)
+        files = try container.decode([String: String].self, forKey: .files)
+        blendFile = try container.decodeIfPresent(String.self, forKey: .blendFile)
+    }
 }
 
 /// Lightweight entry for listing saved PBR materials in the Library view.

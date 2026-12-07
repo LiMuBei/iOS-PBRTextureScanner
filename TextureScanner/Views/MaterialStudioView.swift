@@ -631,7 +631,7 @@ struct MaterialStudioView: View {
 
             if !shareURLs.isEmpty {
                 ShareLink(items: shareURLs) {
-                    Label("Export PNGs", systemImage: "square.and.arrow.up")
+                    Label("Share Pack", systemImage: "square.and.arrow.up")
                         .fontWeight(.semibold)
                         .padding(.vertical, 6)
                 }
@@ -708,7 +708,7 @@ struct MaterialStudioView: View {
             material.savedDirectoryURL = savedDirectoryURL
             generatedMaterial = material
             shareURLs = try await store.prepareShareURLs(for: material)
-            saveStatusMessage = "Saved 6 PBR maps on device (Files › PBRTextures › \(savedDirectoryURL.lastPathComponent))"
+            saveStatusMessage = "Saved 6 PBR maps + Blender file (Files › PBRTextures › \(savedDirectoryURL.lastPathComponent))"
         } catch {
             saveErrorMessage = error.localizedDescription
         }

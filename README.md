@@ -24,13 +24,13 @@ Runs off the main actor on CPU using CoreGraphics with zero external dependencie
 ### Interactive Material Studio & Local Library
 - **3D RealityKit Preview**: Inspect materials in real time on a **Sphere**, **Cube**, **Cylinder**, or **Plane** with orbit camera controls, `1×–3×` UV tiling, and a `360°` studio key light angle slider.
 - **2D Map & 2×2 Tile Inspector**: Inspect each generated map individually with Blender Principled BSDF wiring hints, or verify edge continuity in a `2×2` tiled view with toggleable seam guide lines.
-- **On-Device Storage & Export**: Saves packs as 6 PNGs + `material.json` under `Documents/PBRTextures/<MaterialName>/`, exposed directly in the iOS **Files** app (`On My iPhone › TextureScanner › PBRTextures`) and shareable via `ShareLink`.
+- **On-Device Storage & Blender Export**: Saves packs as 6 PNGs, a ready-to-open **Blender 5.0+ `<MaterialName>.blend`** (with a UV-unwrapped preview sphere, full Principled BSDF wiring, relative `//` texture links, and **Asset Browser** mark), and `material.json` under `Documents/PBRTextures/<MaterialName>/` — exposed in the iOS **Files** app (`On My iPhone › TextureScanner › PBRTextures`) and shareable via `ShareLink`.
 
 ---
 
 ## Exported Maps & Blender Principled BSDF Setup
 
-Each saved material folder contains `material.json` and 6 PNG files:
+Each saved material folder contains `<MaterialName>.blend` (Blender 5.0+, marked as a Blender Asset with relative texture paths and a preview sphere), `material.json`, and 6 PNG files:
 
 | Map | Filename Suffix | Color Space | Blender Principled BSDF Socket |
 | --- | --- | --- | --- |
@@ -52,11 +52,14 @@ TextureScanner/
 ├── Info.plist                           # Files app sharing configuration
 ├── Models/
 │   └── PBRTextureModels.swift           # Map types, settings (backward-compatible Codable), capture & metadata models
+├── Resources/
+│   └── PBRMaterialTemplate.blend        # Uncompressed Blender 5.0+ PBR & Asset Browser template
 ├── Services/
 │   ├── DepthCameraController.swift      # AVFoundation photo + depth streaming, EXIF alignment, live depth heatmap
 │   ├── AlignmentGuidanceManager.swift   # CoreMotion + depth-plane parallel-alignment guidance & haptics
 │   ├── PBRTextureGenerator.swift        # Linear glare removal, flat-fielding, 4-band pyramid quilting, PBR map derivation
-│   ├── LocalTextureStore.swift          # On-device PNG + JSON persistence and ShareLink export
+│   ├── BlenderMaterialExporter.swift    # In-place C-string patcher exporting per-material .blend files
+│   ├── LocalTextureStore.swift          # On-device PNG, .blend & JSON persistence and ShareLink export
 │   └── DemoSurfaceGenerator.swift       # Procedural brick, cobblestone, and oak surfaces with simulated LiDAR depth
 └── Views/
     ├── CaptureView.swift                # Camera stage, HUD controls, PhotosPicker import, demo sample launcher
