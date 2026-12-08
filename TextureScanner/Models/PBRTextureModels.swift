@@ -313,3 +313,60 @@ nonisolated enum PreviewMeshShape: String, CaseIterable, Identifiable, Sendable 
         }
     }
 }
+
+/// Capture workflow mode in the Capture viewfinder.
+nonisolated enum CaptureMode: String, CaseIterable, Identifiable, Sendable {
+    case single = "Single"
+    case mosaic2x2 = "2×2 Stitch"
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .single: "camera.aperture"
+        case .mosaic2x2: "square.grid.2x2"
+        }
+    }
+}
+
+/// Ordered capture slots for the guided 2×2 multi-shot mosaic (clockwise snake scan).
+nonisolated enum MosaicTileSlot: Int, CaseIterable, Identifiable, Sendable {
+    case topLeft = 0
+    case topRight = 1
+    case bottomRight = 2
+    case bottomLeft = 3
+
+    var id: Int { rawValue }
+
+    var column: Int {
+        switch self {
+        case .topLeft, .bottomLeft: 0
+        case .topRight, .bottomRight: 1
+        }
+    }
+
+    var row: Int {
+        switch self {
+        case .topLeft, .topRight: 0
+        case .bottomRight, .bottomLeft: 1
+        }
+    }
+
+    var stepTitle: String {
+        switch self {
+        case .topLeft: "1/4 · Top-Left"
+        case .topRight: "2/4 · Slide Right"
+        case .bottomRight: "3/4 · Slide Down"
+        case .bottomLeft: "4/4 · Slide Left"
+        }
+    }
+
+    var shortInstruction: String {
+        switch self {
+        case .topLeft: "Frame the top-left corner and capture"
+        case .topRight: "Slide right until the left ghost lines up"
+        case .bottomRight: "Slide down until the top ghost lines up"
+        case .bottomLeft: "Slide left until top & right ghosts line up"
+        }
+    }
+}

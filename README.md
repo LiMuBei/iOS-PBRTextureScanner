@@ -5,7 +5,7 @@
 TextureScanner uses your iPhone's camera and depth sensors (LiDAR or Dual-Wide stereo) to capture flat surfaces—wood, brick, stone, fabric, plaster—and synthesizes a complete set of 6 pixel-aligned Physically Based Rendering (PBR) texture maps plus a ready-to-open **Blender 5.0+ `.blend`** material file completely on device, with zero third-party dependencies.
 
 ### Top Features
-- **Guided Parallel Capture & WYSIWYG Cropping**: Real-time spirit-level HUD (`CoreMotion` + live depth-plane normals), distance feedback, optional live depth heatmap, and exact 1:1 reticle cropping.
+- **Guided Parallel Capture & 2×2 Mosaic Stitching**: Real-time spirit-level HUD (`CoreMotion` + live depth-plane normals), distance feedback, optional live depth heatmap, exact 1:1 WYSIWYG reticle cropping, and a guided **2×2 Stitch** mode with live optical slide tracking, AE/AF lock, and 8-DOF homography stitching for larger surface coverage.
 - **6 Seamless PBR Maps On Device**: Generates aligned **Diffuse/Albedo**, **Normal (OpenGL `+Y`)**, **Bump/Height**, **Roughness**, **Specular**, and **Ambient Occlusion** PNGs at `512 px`, `1K`, or `2K`.
 - **Lighting-Resilient Seamless Tiling**: Linear-space specular glare removal, exposure-preserving illumination/contrast leveling, and 4-band Laplacian pyramid quilting so tiles wrap cleanly on all four sides.
 - **Interactive 3D & 2×2 Material Studio**: Live RealityKit PBR preview on Sphere, Cube, Cylinder, or Plane meshes with orbiting studio light, plus individual 2D map and 2×2 seam inspectors.
@@ -36,7 +36,8 @@ TextureScanner uses your iPhone's camera and depth sensors (LiDAR or Dual-Wide s
 - **Parallel-Surface Alignment HUD**: Combines `CoreMotion` gravity vectors with live streaming depth-plane normals (~10 Hz) to guide you into holding the phone parallel to floors, tables, or walls within `3.5°`, with haptic lock-in feedback and distance cues.
 - **WYSIWYG 1:1 Reticle Cropping**: Maps the on-screen 1:1 framing box through `AVCaptureVideoPreviewLayer` into upright photo and depth coordinates (expanding symmetrically into the surrounding sensor margin when seamless tiling is enabled so the final tile matches the framed scale).
 - **Live Depth Heatmap Overlay**: Optional colorized real-time depth preview cropped and contrast-normalized to the framing reticle.
-- **Photo Import & Procedural Demo Samples**: Import existing photos via `PhotosPicker` (automatically extracting embedded Portrait/LiDAR depth or disparity data), or test the full pipeline in the iOS Simulator using 3 built-in procedural surfaces (*Terracotta Brick*, *Cobblestone*, *Oak Planks*) with simulated LiDAR depth.
+- **Guided 2×2 Mosaic Stitching**: Switch between **Single** and **2×2 Stitch** in the viewfinder to scan 4 overlapping tiles (`Top-Left → Top-Right → Bottom-Right → Bottom-Left`) with automatic exposure/white-balance/focus lock after Shot 1, live ~15 Hz optical slide tracking (sweeping edge guide, target-lock ring, and snap haptics), 8-DOF homography registration + 4-tile loop-closure bundle adjustment, minimum-error DP seams, 3-band Laplacian blending, and synchronized metric depth stitching.
+- **Photo Import & Procedural Demo Samples**: Import existing photos via `PhotosPicker` (automatically extracting embedded Portrait/LiDAR depth or disparity data), or test both Single and 2×2 Stitch pipelines in the iOS Simulator using 3 built-in procedural surfaces (*Terracotta Brick*, *Cobblestone*, *Oak Planks*) with simulated LiDAR depth.
 
 ### On-Device PBR Synthesis & Seamless Tiling
 Runs off the main actor on CPU using CoreGraphics with zero external dependencies, producing 6 aligned maps at **512 px**, **1K (`1024 × 1024`)**, or **2K (`2048 × 2048`)**:
@@ -74,23 +75,26 @@ Each saved material folder contains `<MaterialName>.blend` (Blender 5.0+, marked
 TextureScanner/
 ├── MyApp.swift                          # App entry point
 ├── ContentView.swift                    # Two-tab dark UI (Capture & Library)
-├── Info.plist                           # Files app sharing configuration
+├── Info.plist                           # Files app sharing & export compliance configuration
+├── PrivacyInfo.xcprivacy                # Apple App Store privacy manifest
 ├── Models/
-│   └── PBRTextureModels.swift           # Map types, settings (backward-compatible Codable), capture & metadata models
+│   └── PBRTextureModels.swift           # Map types, capture modes, settings (backward-compatible Codable), capture & metadata models
 ├── Resources/
 │   └── PBRMaterialTemplate.blend        # Uncompressed Blender 5.0+ PBR & Asset Browser template
 ├── Services/
-│   ├── DepthCameraController.swift      # AVFoundation photo + depth streaming, EXIF alignment, live depth heatmap
+│   ├── DepthCameraController.swift      # AVFoundation photo, depth & Y-plane video streaming, AE/AF lock, EXIF alignment
 │   ├── AlignmentGuidanceManager.swift   # CoreMotion + depth-plane parallel-alignment guidance & haptics
+│   ├── MosaicLiveTracker.swift          # ~15 Hz 64×64 optical translation tracker guiding live 2×2 mosaic slides
+│   ├── MosaicStitcher.swift             # 8-DOF homography registration, 4-tile bundle adjustment, DP seams & depth stitcher
 │   ├── PBRTextureGenerator.swift        # Linear glare removal, flat-fielding, 4-band pyramid quilting, PBR map derivation
 │   ├── BlenderMaterialExporter.swift    # In-place C-string patcher exporting per-material .blend files
 │   ├── ZipPackager.swift                # Zero-dependency cross-platform PKZIP packager (Deflate for .blend/.json)
 │   ├── LocalTextureStore.swift          # On-device storage, ZIP/folder export & security-scoped Cloud/SMB auto-sync
-│   └── DemoSurfaceGenerator.swift       # Procedural brick, cobblestone, and oak surfaces with simulated LiDAR depth
+│   └── DemoSurfaceGenerator.swift       # Procedural Single & 2×2 brick, cobblestone, and oak surfaces with simulated LiDAR depth
 └── Views/
-    ├── CaptureView.swift                # Camera stage, HUD controls, PhotosPicker import, demo sample launcher
+    ├── CaptureView.swift                # Camera stage, Single/2×2 mode HUD, PhotosPicker import, demo sample launcher
     ├── CameraPreviewView.swift          # AVCaptureVideoPreviewLayer with tap-to-focus & sensor-space reticle mapping
-    ├── AlignmentOverlayView.swift       # 1:1 framing reticle, spirit-level bubble HUD, live depth overlay
+    ├── AlignmentOverlayView.swift       # 1:1 reticle, spirit-level HUD, live 2×2 target/edge guides & depth overlay
     ├── MaterialStudioView.swift         # Live parameter tuning, 3D/2D/2×2 preview stage, save, sync & export bar
     ├── RealityKitPreviewView.swift      # Interactive RealityView PhysicallyBasedMaterial preview
     ├── DocumentPickerModifiers.swift    # Native iOS Files/Cloud Drive export picker & Share Sheet wrappers

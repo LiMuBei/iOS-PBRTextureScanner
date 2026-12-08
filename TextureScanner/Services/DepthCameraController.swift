@@ -8,21 +8,25 @@ import Observation
 #if os(iOS)
 import UIKit
 
-/// Thread-confined mutable state for AVFoundation capture session and depth streaming,
-/// accessed exclusively from `sessionQueue` and `depthQueue`.
+/// Thread-confined mutable state for AVFoundation capture session, depth streaming,
+/// and live 2×2 mosaic optical tracking, accessed from `sessionQueue`, `depthQueue`, and `trackingQueue`.
 private nonisolated final class CameraPipelineState: @unchecked Sendable {
     let session = AVCaptureSession()
     let photoOutput = AVCapturePhotoOutput()
     let depthDataOutput = AVCaptureDepthDataOutput()
+    let videoDataOutput = AVCaptureVideoDataOutput()
+    let mosaicTracker = MosaicLiveTracker()
     let ciContext = CIContext()
 
     var videoDevice: AVCaptureDevice?
     var isConfigured = false
     var wantsDepthOverlay = false
     var lastDepthOverlayTime: CFTimeInterval = 0
+    var lastMosaicTrackTime: CFTimeInterval = 0
     var activeDepthSensorLabel: String = "Photo Depth Estimate"
     var pendingCaptureSensorCropRect: CGRect?
     var liveDepthCropRect: CGRect?
+    var liveVideoCropRect: CGRect?
 }
 #endif
 
@@ -46,12 +50,16 @@ final class DepthCameraController: NSObject {
     private(set) var hasDepthSensor: Bool = false
     private(set) var isTorchOn: Bool = false
     private(set) var isCapturing: Bool = false
+    private(set) var isCaptureLocked: Bool = false
     /// Optional colorized live depth preview overlay rendered from streaming depth frames.
     private(set) var liveDepthOverlay: CGImage?
     var showLiveDepthOverlay: Bool = false
 
     /// Called on the main actor when live streaming depth computes a surface plane reading.
     var onDepthPlaneUpdate: ((DepthPlaneReading) -> Void)?
+
+    /// Called on the main actor (~15 Hz) while guiding a 2×2 mosaic slide between consecutive shots.
+    var onMosaicTrackingUpdate: ((MosaicTrackingState) -> Void)?
 
     /// Queries the live preview layer for the current reticle crop rect in raw sensor space (`[0, 1] × [0, 1]`).
     @ObservationIgnored var sensorCropRectProvider: (() -> CGRect?)?
@@ -60,6 +68,7 @@ final class DepthCameraController: NSObject {
     @ObservationIgnored private nonisolated let pipeline = CameraPipelineState()
     @ObservationIgnored private let sessionQueue = DispatchQueue(label: "com.pbrtexture.camera.session", qos: .userInitiated)
     @ObservationIgnored private let depthQueue = DispatchQueue(label: "com.pbrtexture.camera.depth", qos: .userInitiated)
+    @ObservationIgnored private let trackingQueue = DispatchQueue(label: "com.pbrtexture.camera.tracking", qos: .userInitiated)
     @ObservationIgnored private var photoContinuation: CheckedContinuation<CapturedSurfaceData, any Error>?
 
     var session: AVCaptureSession { pipeline.session }
@@ -71,6 +80,30 @@ final class DepthCameraController: NSObject {
         let pipelineRef = pipeline
         depthQueue.async {
             pipelineRef.liveDepthCropRect = uprightRect
+        }
+        trackingQueue.async {
+            pipelineRef.liveVideoCropRect = uprightRect
+        }
+        #endif
+    }
+
+    /// Starts live optical tracking from a just-captured square reference tile toward `nextSlot`.
+    func startMosaicTracking(for nextSlot: MosaicTileSlot, referenceSquare: CGImage) {
+        #if os(iOS) && !targetEnvironment(simulator)
+        let pipelineRef = pipeline
+        trackingQueue.async {
+            pipelineRef.mosaicTracker.configure(nextSlot: nextSlot, referenceSquare: referenceSquare)
+            pipelineRef.lastMosaicTrackTime = 0
+        }
+        #endif
+    }
+
+    /// Stops live optical mosaic tracking (zero CPU cost when inactive).
+    func stopMosaicTracking() {
+        #if os(iOS) && !targetEnvironment(simulator)
+        let pipelineRef = pipeline
+        trackingQueue.async {
+            pipelineRef.mosaicTracker.reset()
         }
         #endif
     }
@@ -124,9 +157,54 @@ final class DepthCameraController: NSObject {
 
     func stopSession() {
         #if os(iOS) && !targetEnvironment(simulator)
+        stopMosaicTracking()
+        setCaptureSettingsLocked(false)
         Task {
             await runSessionOnQueue(start: false)
         }
+        #endif
+    }
+
+    /// Locks or unlocks exposure, white balance, and focus across multi-shot mosaic captures
+    /// so all 4 tiles share consistent brightness, color temperature, and focal plane.
+    func setCaptureSettingsLocked(_ locked: Bool) {
+        #if os(iOS) && !targetEnvironment(simulator)
+        let pipelineRef = pipeline
+        sessionQueue.async { [weak self] in
+            guard let device = pipelineRef.videoDevice else { return }
+            do {
+                try device.lockForConfiguration()
+                if locked {
+                    if device.isExposureModeSupported(.locked) {
+                        device.exposureMode = .locked
+                    }
+                    if device.isWhiteBalanceModeSupported(.locked) {
+                        device.whiteBalanceMode = .locked
+                    }
+                    if device.isFocusModeSupported(.locked) {
+                        device.focusMode = .locked
+                    }
+                } else {
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                    if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                        device.whiteBalanceMode = .continuousAutoWhiteBalance
+                    }
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
+                }
+                device.unlockForConfiguration()
+                Task { @MainActor [weak self] in
+                    self?.isCaptureLocked = locked
+                }
+            } catch {
+                // Ignore lock failures on unsupported hardware states.
+            }
+        }
+        #else
+        isCaptureLocked = locked
         #endif
     }
 
@@ -156,6 +234,7 @@ final class DepthCameraController: NSObject {
 
     func focus(at normalizedPoint: CGPoint) {
         #if os(iOS) && !targetEnvironment(simulator)
+        guard !isCaptureLocked else { return }
         let pipelineRef = pipeline
         sessionQueue.async {
             guard let device = pipelineRef.videoDevice else { return }
@@ -416,6 +495,7 @@ final class DepthCameraController: NSObject {
     private func configureSessionIfNeeded() async throws -> (label: String, supportsDepth: Bool) {
         let pipelineRef = pipeline
         let depthQueueRef = depthQueue
+        let trackingQueueRef = trackingQueue
         return try await withCheckedThrowingContinuation { continuation in
             sessionQueue.async { [weak self] in
                 guard let self else { return }
@@ -493,6 +573,16 @@ final class DepthCameraController: NSObject {
                         pipelineRef.depthDataOutput.isFilteringEnabled = true
                         pipelineRef.depthDataOutput.setDelegate(self, callbackQueue: depthQueueRef)
                         pipelineRef.session.addOutput(pipelineRef.depthDataOutput)
+                    }
+
+                    // Add lightweight Y-plane video output for real-time 2×2 mosaic slide guidance.
+                    pipelineRef.videoDataOutput.alwaysDiscardsLateVideoFrames = true
+                    pipelineRef.videoDataOutput.videoSettings = [
+                        kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                    ]
+                    if pipelineRef.session.canAddOutput(pipelineRef.videoDataOutput) {
+                        pipelineRef.videoDataOutput.setSampleBufferDelegate(self, queue: trackingQueueRef)
+                        pipelineRef.session.addOutput(pipelineRef.videoDataOutput)
                     }
 
                     pipelineRef.session.commitConfiguration()
@@ -784,6 +874,96 @@ extension DepthCameraController: AVCaptureDepthDataOutputDelegate {
             shouldInterpolate: true,
             intent: .defaultIntent
         )
+    }
+}
+
+extension DepthCameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
+    nonisolated func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        // Zero overhead when not actively guiding a 2×2 mosaic slide.
+        guard pipeline.mosaicTracker.isActive else { return }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - pipeline.lastMosaicTrackTime >= 0.065 else { return }
+        pipeline.lastMosaicTrackTime = now
+
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        let rawW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let rawH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        guard rawW > 16, rawH > 16,
+              let baseAddress = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)
+        else { return }
+
+        let yPlane = baseAddress.assumingMemoryBound(to: UInt8.self)
+
+        // Resolve upright reticle crop rect (fallback to centered 1:1 square if preview hasn't reported yet).
+        let isLandscapeSensor = rawW >= rawH
+        let uprightW = isLandscapeSensor ? Float(rawH) : Float(rawW)
+        let uprightH = isLandscapeSensor ? Float(rawW) : Float(rawH)
+        let cropRect: CGRect
+        if let liveRect = pipeline.liveVideoCropRect, liveRect.width > 0.05, liveRect.height > 0.05 {
+            cropRect = liveRect
+        } else {
+            let side = min(uprightW, uprightH)
+            let nw = CGFloat(side / uprightW)
+            let nh = CGFloat(side / uprightH)
+            cropRect = CGRect(x: (1.0 - nw) * 0.5, y: (1.0 - nh) * 0.5, width: nw, height: nh)
+        }
+
+        // Sample a 64×64 upright luma grid directly from the camera's Y-plane (zero allocation).
+        let trackSize = MosaicLiveTracker.trackSize
+        var luma64 = [Float](repeating: 0, count: trackSize * trackSize)
+        let minX = Float(cropRect.minX)
+        let minY = Float(cropRect.minY)
+        let spanX = Float(cropRect.width)
+        let spanY = Float(cropRect.height)
+        let invTrack = 1.0 / Float(trackSize)
+        let inv255: Float = 1.0 / 255.0
+        let maxRawX = rawW - 1
+        let maxRawY = rawH - 1
+        let rawWF = Float(rawW)
+        let rawHF = Float(rawH)
+
+        if isLandscapeSensor {
+            // Raw camera sensor is rotated 90° CCW relative to portrait upright (.right):
+            //   sx = uy,  sy = 1.0 - ux
+            for y in 0..<trackSize {
+                let uy = minY + (Float(y) + 0.5) * invTrack * spanY
+                let sx = min(max(0, Int(uy * rawWF)), maxRawX)
+                let dstRow = y * trackSize
+                for x in 0..<trackSize {
+                    let ux = minX + (Float(x) + 0.5) * invTrack * spanX
+                    let sy = min(max(0, Int((1.0 - ux) * rawHF)), maxRawY)
+                    luma64[dstRow + x] = Float(yPlane[sy * bytesPerRow + sx]) * inv255
+                }
+            }
+        } else {
+            for y in 0..<trackSize {
+                let uy = minY + (Float(y) + 0.5) * invTrack * spanY
+                let sy = min(max(0, Int(uy * rawHF)), maxRawY)
+                let srcRow = sy * bytesPerRow
+                let dstRow = y * trackSize
+                for x in 0..<trackSize {
+                    let ux = minX + (Float(x) + 0.5) * invTrack * spanX
+                    let sx = min(max(0, Int(ux * rawWF)), maxRawX)
+                    luma64[dstRow + x] = Float(yPlane[srcRow + sx]) * inv255
+                }
+            }
+        }
+
+        let state = pipeline.mosaicTracker.processFrame(luma64: luma64)
+        Task { @MainActor [weak self] in
+            self?.onMosaicTrackingUpdate?(state)
+        }
     }
 }
 #endif

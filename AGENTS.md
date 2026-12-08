@@ -15,13 +15,14 @@ TextureScanner is a native SwiftUI app (primarily targeting iPhone, with multi-p
 | Area | Path | Responsibility |
 | --- | --- | --- |
 | App Entry | `TextureScanner/MyApp.swift`, `TextureScanner/ContentView.swift` | Two-tab dark-mode shell (`Capture` and `Library`) |
-| Models | `TextureScanner/Models/PBRTextureModels.swift` | `PBRMapType`, `TextureResolution`, `PBRGenerationSettings`, `DepthField`, `CapturedSurfaceData`, `GeneratedPBRMaterial`, saved metadata structs |
-| Capture & Depth | `TextureScanner/Services/DepthCameraController.swift` | `AVCaptureSession` (LiDAR → Dual-Wide → Dual → Triple → Wide), high-res photo + depth capture, live ~10 Hz depth plane & heatmap, EXIF sensor-rect transform, Photos depth import |
+| Models | `TextureScanner/Models/PBRTextureModels.swift` | `PBRMapType`, `TextureResolution`, `CaptureMode`, `MosaicTileSlot`, `PBRGenerationSettings`, `DepthField`, `CapturedSurfaceData`, `GeneratedPBRMaterial`, saved metadata structs |
+| Capture & Depth | `TextureScanner/Services/DepthCameraController.swift` | `AVCaptureSession` (LiDAR → Dual-Wide → Dual → Triple → Wide), high-res photo + depth capture, live ~10 Hz depth plane & heatmap, ~15 Hz Y-plane mosaic tracking feed, AE/AF lock, EXIF sensor-rect transform, Photos depth import |
 | Alignment | `TextureScanner/Services/AlignmentGuidanceManager.swift` | `CoreMotion` gravity + depth-plane parallel-alignment guidance (`3.5°` tolerance, haptics) |
+| 2×2 Mosaic Engine | `TextureScanner/Services/MosaicLiveTracker.swift`, `MosaicStitcher.swift` | Live 64×64 optical slide tracker; 2-pass dense patch ZNCC → RANSAC 8-DOF homography, 4-tile LM bundle adjustment, loop-closure edge repair, 2D coverage DP, minimum-error DP seams, 3-band Laplacian color + depth stitching |
 | PBR Engine | `TextureScanner/Services/PBRTextureGenerator.swift` | Crop resolution, linear glare suppression, exposure-preserving flat-field/contrast leveling, quadratic depth detrending, 4-band Laplacian pyramid DP quilting, normal/bump/AO/roughness/specular generation |
 | Storage & Cloud Export | `TextureScanner/Services/LocalTextureStore.swift`, `BlenderMaterialExporter.swift`, `ZipPackager.swift`, `Resources/PBRMaterialTemplate.blend` | Persists 6 PNGs + patched Blender 5.0+ `.blend` (Asset-marked material + preview sphere) + `material.json` to `Documents/PBRTextures`, packages clean `.zip` archives, and exports/auto-syncs to iOS Files providers (GDrive, OneDrive, Proton Drive, iCloud, SMB) |
-| Demo Data | `TextureScanner/Services/DemoSurfaceGenerator.swift` | Procedural brick, cobblestone, and oak captures with simulated LiDAR depth |
-| Capture UI | `TextureScanner/Views/CaptureView.swift`, `CameraPreviewView.swift`, `AlignmentOverlayView.swift` | Viewfinder, shared `"captureStage"` coordinate mapping for reticle cropping, spirit-level HUD |
+| Demo Data | `TextureScanner/Services/DemoSurfaceGenerator.swift` | Procedural Single & 2×2 overlapping brick, cobblestone, and oak captures with simulated LiDAR depth |
+| Capture UI | `TextureScanner/Views/CaptureView.swift`, `CameraPreviewView.swift`, `AlignmentOverlayView.swift` | Viewfinder, shared `"captureStage"` coordinate mapping for reticle cropping, spirit-level HUD, 2×2 Stitch progress bar, onion-skin ghosts, live sweeping edge & target-lock ring |
 | Studio & Preview | `TextureScanner/Views/MaterialStudioView.swift`, `RealityKitPreviewView.swift`, `MaterialLibraryView.swift`, `DocumentPickerModifiers.swift` | Debounced parameter sliders, 3D RealityKit PBR preview, 2D/2×2 map inspectors, saved library grid, Cloud/Files export & sync folder picker |
 
 ## Build & Verification Commands
@@ -71,7 +72,7 @@ xcrun devicectl device copy from \
 
 - **Default actor isolation is `MainActor`**: `project.xcproj` sets `SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor` and `SWIFT_APPROACHABLE_CONCURRENCY = YES`.
   - Any model struct, enum, or background worker used inside `Task.detached` **must** be explicitly marked `nonisolated` and `Sendable`.
-  - Keep `AVFoundation` session/depth mutable state confined to `CameraPipelineState` on `sessionQueue` / `depthQueue` and hop back to `@MainActor` before updating `@Observable` properties.
+  - Keep `AVFoundation` session/depth/video-tracking mutable state confined to `CameraPipelineState` on `sessionQueue` / `depthQueue` / `trackingQueue` and hop back to `@MainActor` before updating `@Observable` properties.
 - **Platform guards**: Preserve `#if os(iOS)` and `#if targetEnvironment(simulator)` conditionals so Simulator and non-iOS builds stay green.
 - **Zero-warning policy**: Ensure `xcodebuild` compiles with zero Swift compiler warnings.
 

@@ -29,97 +29,150 @@ nonisolated enum DemoSurfaceSample: String, CaseIterable, Identifiable, Sendable
     /// Generates a photorealistic synthetic color image paired with a metric depth buffer (in meters).
     func generateCapture() async -> CapturedSurfaceData {
         await Task.detached(priority: .userInitiated) {
-            let size = 512
-            let depthSize = 192
-            var rgba = [UInt8](repeating: 255, count: size * size * 4)
-            var depthValues = [Float](repeating: 0.65, count: depthSize * depthSize)
-
-            // Base plane at ~0.65m with a tiny intentional 2° tilt to exercise plane detrending.
-            let baseDistance: Float = 0.65
-
-            for y in 0..<size {
-                let fy = Float(y) / Float(size)
-                let row = y * size * 4
-                for x in 0..<size {
-                    let fx = Float(x) / Float(size)
-                    let (color, _) = evaluate(u: fx, v: fy)
-                    let idx = row + x * 4
-                    rgba[idx]     = UInt8(min(max(color.0 * 255, 0), 255))
-                    rgba[idx + 1] = UInt8(min(max(color.1 * 255, 0), 255))
-                    rgba[idx + 2] = UInt8(min(max(color.2 * 255, 0), 255))
-                    rgba[idx + 3] = 255
-                }
-            }
-
-            var minD: Float = .greatestFiniteMagnitude
-            var maxD: Float = -.greatestFiniteMagnitude
-            for y in 0..<depthSize {
-                let fy = Float(y) / Float(depthSize)
-                for x in 0..<depthSize {
-                    let fx = Float(x) / Float(depthSize)
-                    let (_, height) = evaluate(u: fx, v: fy)
-                    // Subtle tilt + surface relief (protrusions are closer -> smaller depth).
-                    let tilt = (fx - 0.5) * 0.025 + (fy - 0.5) * 0.015
-                    let reliefMeters = height * 0.018
-                    let d = baseDistance + tilt - reliefMeters
-                    depthValues[y * depthSize + x] = d
-                    minD = min(minD, d)
-                    maxD = max(maxD, d)
-                }
-            }
-
-            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-            let provider = CGDataProvider(data: Data(rgba) as CFData)
-            let createdImage = provider.flatMap {
-                CGImage(
-                    width: size,
-                    height: size,
-                    bitsPerComponent: 8,
-                    bitsPerPixel: 32,
-                    bytesPerRow: size * 4,
-                    space: colorSpace,
-                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                    provider: $0,
-                    decode: nil,
-                    shouldInterpolate: true,
-                    intent: .defaultIntent
-                )
-            }
-
-            let image: CGImage
-            if let createdImage {
-                image = createdImage
-            } else {
-                let fallbackCtx = CGContext(
-                    data: nil,
-                    width: 1,
-                    height: 1,
-                    bitsPerComponent: 8,
-                    bytesPerRow: 4,
-                    space: colorSpace,
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                )
-                guard let fallback = fallbackCtx?.makeImage() else {
-                    preconditionFailure("Unable to allocate CoreGraphics image.")
-                }
-                image = fallback
-            }
-
-            let depthField = DepthField(
-                width: depthSize,
-                height: depthSize,
-                values: depthValues,
-                minValidDepth: minD,
-                maxValidDepth: maxD
-            )
-
-            return CapturedSurfaceData(
-                colorImage: image,
-                depthField: depthField,
-                depthSourceLabel: "Simulated LiDAR Depth",
-                suggestedName: rawValue.replacingOccurrences(of: " ", with: "_")
+            self.renderTile(
+                originU: 0,
+                originV: 0,
+                span: 1.0,
+                size: 512,
+                depthSize: 192,
+                exposureScale: 1.0,
+                tiltX: 0.025,
+                tiltY: 0.015,
+                suggestedName: self.rawValue.replacingOccurrences(of: " ", with: "_")
             )
         }.value
+    }
+
+    /// Generates 4 overlapping synthetic tiles ordered `[topLeft, topRight, bottomRight, bottomLeft]`
+    /// with realistic handheld framing jitter, subtle per-shot exposure drift, and varying camera tilt
+    /// so the 2×2 stitcher can be verified end-to-end on macOS and the iOS Simulator.
+    func generateMosaicCapture() async -> [CapturedSurfaceData] {
+        await Task.detached(priority: .userInitiated) {
+            let baseName = self.rawValue.replacingOccurrences(of: " ", with: "_")
+            // Nominal step 0.62 (~38% overlap) plus realistic handheld X/Y jitter (~10–20 px at 768 px).
+            let specs: [(u: Float, v: Float, exp: Float, tx: Float, ty: Float)] = [
+                (0.000, 0.000, 1.000,  0.020,  0.012), // Top-Left
+                (0.642, 0.024, 0.955, -0.014,  0.018), // Top-Right
+                (0.608, 0.635, 1.045,  0.016, -0.015), // Bottom-Right
+                (0.022, 0.612, 0.975, -0.018, -0.012)  // Bottom-Left
+            ]
+
+            return specs.enumerated().map { idx, spec in
+                self.renderTile(
+                    originU: spec.u,
+                    originV: spec.v,
+                    span: 1.0,
+                    size: 768,
+                    depthSize: 192,
+                    exposureScale: spec.exp,
+                    tiltX: spec.tx,
+                    tiltY: spec.ty,
+                    suggestedName: idx == 0 ? baseName : "\(baseName)_tile\(idx + 1)"
+                )
+            }
+        }.value
+    }
+
+    private func renderTile(
+        originU: Float,
+        originV: Float,
+        span: Float,
+        size: Int,
+        depthSize: Int,
+        exposureScale: Float,
+        tiltX: Float,
+        tiltY: Float,
+        suggestedName: String
+    ) -> CapturedSurfaceData {
+        var rgba = [UInt8](repeating: 255, count: size * size * 4)
+        var depthValues = [Float](repeating: 0.65, count: depthSize * depthSize)
+        let baseDistance: Float = 0.65
+
+        for y in 0..<size {
+            let fy = Float(y) / Float(size)
+            let v = originV + fy * span
+            let row = y * size * 4
+            for x in 0..<size {
+                let fx = Float(x) / Float(size)
+                let u = originU + fx * span
+                let (color, _) = evaluate(u: u, v: v)
+                let idx = row + x * 4
+                rgba[idx]     = UInt8(min(max(color.0 * exposureScale * 255, 0), 255))
+                rgba[idx + 1] = UInt8(min(max(color.1 * exposureScale * 255, 0), 255))
+                rgba[idx + 2] = UInt8(min(max(color.2 * exposureScale * 255, 0), 255))
+                rgba[idx + 3] = 255
+            }
+        }
+
+        var minD: Float = .greatestFiniteMagnitude
+        var maxD: Float = -.greatestFiniteMagnitude
+        for y in 0..<depthSize {
+            let fy = Float(y) / Float(depthSize)
+            let v = originV + fy * span
+            for x in 0..<depthSize {
+                let fx = Float(x) / Float(depthSize)
+                let u = originU + fx * span
+                let (_, height) = evaluate(u: u, v: v)
+                let tilt = (fx - 0.5) * tiltX + (fy - 0.5) * tiltY
+                let reliefMeters = height * 0.018
+                let d = baseDistance + tilt - reliefMeters
+                depthValues[y * depthSize + x] = d
+                minD = min(minD, d)
+                maxD = max(maxD, d)
+            }
+        }
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let provider = CGDataProvider(data: Data(rgba) as CFData)
+        let createdImage = provider.flatMap {
+            CGImage(
+                width: size,
+                height: size,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: size * 4,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: $0,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+        }
+
+        let image: CGImage
+        if let createdImage {
+            image = createdImage
+        } else {
+            let fallbackCtx = CGContext(
+                data: nil,
+                width: 1,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )
+            guard let fallback = fallbackCtx?.makeImage() else {
+                preconditionFailure("Unable to allocate CoreGraphics image.")
+            }
+            image = fallback
+        }
+
+        let depthField = DepthField(
+            width: depthSize,
+            height: depthSize,
+            values: depthValues,
+            minValidDepth: minD,
+            maxValidDepth: maxD
+        )
+
+        return CapturedSurfaceData(
+            colorImage: image,
+            depthField: depthField,
+            depthSourceLabel: "Simulated LiDAR Depth",
+            suggestedName: suggestedName
+        )
     }
 
     private func evaluate(u: Float, v: Float) -> ((Float, Float, Float), Float) {
